@@ -15,6 +15,7 @@ import android.widget.EditText;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
+import androidx.appcompat.app.AlertDialog;
 import androidx.constraintlayout.widget.ConstraintLayout;
 import androidx.fragment.app.Fragment;
 import androidx.recyclerview.widget.RecyclerView;
@@ -49,6 +50,7 @@ public class SearchActivity extends InstanceActivity {
     private TabLayout categoriesBar;
     private TextView categorySelector;
     private com.RobinNotBad.BiliClient.player.PlayerOptionsMenu categoryPicker;
+    private AlertDialog clearHistoryDialog;
     private float searchClockTextSize;
     private int resultsScrollState, categoryScrollDistance;
     private boolean categoryChangedThisDrag = true;
@@ -208,7 +210,11 @@ public class SearchActivity extends InstanceActivity {
             });
 
             searchBtn.setOnClickListener(view -> searchKeyword(keywordInput.getText().toString()));
-            searchBtn.setOnLongClickListener(this::jumpToTargetId);
+            searchBtn.setOnLongClickListener(view -> {
+                showClearHistoryDialog();
+                return true;
+            });
+            searchBtn.setContentDescription(getString(R.string.search_button_description));
             keywordInput.setOnEditorActionListener((textView, actionId, event) -> {
                 if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE || event != null
                         && KeyEvent.KEYCODE_ENTER == event.getKeyCode() && KeyEvent.ACTION_DOWN == event.getAction()) {
@@ -313,7 +319,7 @@ public class SearchActivity extends InstanceActivity {
             }
 
             if (getIntent().getStringExtra("keyword") != null) {
-                findViewById(R.id.top).setOnClickListener(view1 -> finish());
+                setTopbarBackAction(this::finish);
                 keywordInput.setText(getIntent().getStringExtra("keyword"));
                 MsgUtil.showMsg("可点击标题栏返回详情页");
             }
@@ -329,10 +335,33 @@ public class SearchActivity extends InstanceActivity {
         });
     }
 
-    public boolean jumpToTargetId(View view) {
-        String text = keywordInput.getText().toString();
-        LinkUrlUtil.handleId(this, text);
-        return true;
+    private void showClearHistoryDialog() {
+        if (clearHistoryDialog != null && clearHistoryDialog.isShowing()) return;
+        String input = keywordInput.getText().toString().trim();
+        boolean hasTarget = LinkUrlUtil.hasTargetId(input);
+        if (searchHistory.isEmpty()) {
+            if (hasTarget) LinkUrlUtil.handleId(this, input);
+            else MsgUtil.showMsg(getString(R.string.search_history_empty));
+            return;
+        }
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(R.string.search_history_clear_title)
+                .setMessage(R.string.search_history_clear_message)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.search_history_clear, (dialog, which) -> {
+                    int count = searchHistory.size();
+                    searchHistory.clear();
+                    SharedPreferencesUtil.putString(SharedPreferencesUtil.search_history, "[]");
+                    searchHistoryAdapter.notifyItemRangeRemoved(0, count);
+                });
+        if (hasTarget) {
+            builder.setNeutralButton(R.string.search_open_target, (dialog, which) -> LinkUrlUtil.handleId(this, input));
+        }
+        clearHistoryDialog = builder.create();
+        clearHistoryDialog.setCanceledOnTouchOutside(true);
+        MsgUtil.prepareAlertDialog(clearHistoryDialog);
+        clearHistoryDialog.show();
     }
 
     @SuppressLint("NotifyDataSetChanged")
@@ -463,7 +492,23 @@ public class SearchActivity extends InstanceActivity {
         super.onSaveInstanceState(outState);
     }
 
+    @SuppressLint("NotifyDataSetChanged")
+    private void refreshSearchHistory() {
+        if (searchHistoryAdapter == null) return;
+        String saved = SharedPreferencesUtil.getString(SharedPreferencesUtil.search_history, "[]");
+        if (saved.equals(new JSONArray(searchHistory).toString())) return;
+        try {
+            ArrayList<String> updated = JsonUtil.jsonToArrayList(new JSONArray(saved), false);
+            searchHistory.clear();
+            searchHistory.addAll(updated);
+            searchHistoryAdapter.notifyDataSetChanged();
+        } catch (JSONException error) {
+            Log.w("SearchActivity", "读取搜索历史失败", error);
+        }
+    }
+
     @Override protected void onDestroy() {
+        if (clearHistoryDialog != null) clearHistoryDialog.dismiss();
         if (categoryPicker != null) categoryPicker.dismiss();
         if (categoryMediator != null) categoryMediator.detach();
         if (handler != null) handler.removeCallbacksAndMessages(null);
@@ -548,6 +593,7 @@ public class SearchActivity extends InstanceActivity {
 
     @Override protected void onResume() {
         super.onResume();
+        refreshSearchHistory();
         if (categorySelector != null) {
             setSearchCategoriesVisible(true);
             updateSearchCategory(viewPager.getCurrentItem());

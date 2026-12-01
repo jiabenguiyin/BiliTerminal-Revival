@@ -8,7 +8,11 @@ import android.os.Bundle;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
+import android.view.Gravity;
+import android.view.View;
 import android.view.WindowManager;
+import android.widget.RelativeLayout;
+import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.LinearLayoutManager;
@@ -26,6 +30,7 @@ import com.RobinNotBad.BiliClient.model.ContentType;
 import com.RobinNotBad.BiliClient.model.Reply;
 import com.RobinNotBad.BiliClient.ui.widget.recycler.CustomLinearManager;
 import com.RobinNotBad.BiliClient.util.CenterThreadPool;
+import com.RobinNotBad.BiliClient.util.LinkUrlUtil;
 import com.RobinNotBad.BiliClient.util.MsgUtil;
 import com.RobinNotBad.BiliClient.util.SharedPreferencesUtil;
 import com.RobinNotBad.BiliClient.util.TerminalContext;
@@ -35,13 +40,17 @@ import org.greenrobot.eventbus.ThreadMode;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 import java.util.concurrent.Future;
 
 //评论详细信息
 //2023-07-22
 
 public class ReplyInfoActivity extends BaseActivity {
+    public static final String EXTRA_SHOW_SOURCE_PAGE = "show_source_page";
+    public static final String EXTRA_SOURCE_ID = "source_page_id";
+    public static final String EXTRA_SOURCE_BVID = "source_page_bvid";
+    public static final String EXTRA_SOURCE_URL = "source_page_url";
+    public static final String EXTRA_REPLY_PREVIEW = "reply_notification_preview";
 
     private long oid, rpid, up_mid;
     private long seekReply;
@@ -69,19 +78,28 @@ public class ReplyInfoActivity extends BaseActivity {
         rpid = intent.getLongExtra("rpid", 0);
         seekReply = intent.getLongExtra("seekReply", -1);
         oid = intent.getLongExtra("oid", 0);
+        boolean fromNotification = intent.getBooleanExtra(EXTRA_SHOW_SOURCE_PAGE, false);
         try {
             type = ContentType.getContentType(intent.getIntExtra("type", 1));
         } catch (ContentType.TerminalIllegalTypeCodeException e) {
-            throw new RuntimeException(e);
+            if (!fromNotification) throw new RuntimeException(e);
         }
         up_mid = intent.getLongExtra("up_mid", -1);
         isManager = intent.getBooleanExtra("is_manager", false);
 
         refreshLayout = findViewById(R.id.swipeRefreshLayout);
         recyclerView = findViewById(R.id.recyclerView);
-        refreshLayout.setOnRefreshListener(this::refresh);
 
         setPageName("评论详情");
+        if (fromNotification) {
+            showSourcePage(intent);
+            if (type == null || oid <= 0 || rpid <= 0) {
+                refreshLayout.setVisibility(View.GONE);
+                showReplyPreview();
+                return;
+            }
+        }
+        refreshLayout.setOnRefreshListener(this::refresh);
 
         if (SharedPreferencesUtil.getBoolean("ui_landscape", false)) {
             WindowManager windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
@@ -111,6 +129,7 @@ public class ReplyInfoActivity extends BaseActivity {
                         replyAdapter.isManager = isManager;
                         replyAdapter.isDetail = true;
                         setOnSortSwitch();
+                        findViewById(R.id.emptyTip).setVisibility(View.GONE);
                         recyclerView.setLayoutManager(new CustomLinearManager(this));
                         recyclerView.setAdapter(replyAdapter);
                         recyclerView.addOnScrollListener(new RecyclerView.OnScrollListener() {
@@ -144,9 +163,57 @@ public class ReplyInfoActivity extends BaseActivity {
         });
     }
 
+    private void showReplyPreview() {
+        String text = getIntent().getStringExtra(EXTRA_REPLY_PREVIEW);
+        TextView preview = findViewById(R.id.emptyTip);
+        RelativeLayout.LayoutParams params = (RelativeLayout.LayoutParams) preview.getLayoutParams();
+        params.addRule(RelativeLayout.BELOW, R.id.reply_source_page);
+        int padding = getResources().getDimensionPixelSize(R.dimen.activity_padding_horizontal);
+        preview.setLayoutParams(params);
+        preview.setPadding(padding, padding, padding, padding);
+        preview.setGravity(Gravity.TOP | Gravity.LEFT);
+        preview.setText(text == null || text.isEmpty() ? getString(R.string.reply_notification_preview_unavailable) : text);
+        preview.setVisibility(View.VISIBLE);
+    }
+
+    private void showSourcePage(Intent intent) {
+        RelativeLayout root = (RelativeLayout) refreshLayout.getParent();
+        View button = getLayoutInflater().inflate(R.layout.view_reply_source_page, root, false);
+        RelativeLayout.LayoutParams buttonParams = (RelativeLayout.LayoutParams) button.getLayoutParams();
+        buttonParams.addRule(RelativeLayout.BELOW, R.id.top);
+        root.addView(button, buttonParams);
+
+        RelativeLayout.LayoutParams listParams = (RelativeLayout.LayoutParams) refreshLayout.getLayoutParams();
+        listParams.addRule(RelativeLayout.BELOW, R.id.reply_source_page);
+        refreshLayout.setLayoutParams(listParams);
+
+        long sourceId = intent.getLongExtra(EXTRA_SOURCE_ID, 0);
+        String bvid = intent.getStringExtra(EXTRA_SOURCE_BVID);
+        String url = intent.getStringExtra(EXTRA_SOURCE_URL);
+        button.setOnClickListener(view -> openSourcePage(this, type, sourceId, bvid, url));
+    }
+
+    private static void openSourcePage(Context context, ContentType type, long id, String bvid, String url) {
+        TerminalContext terminal = TerminalContext.getInstance();
+        if (type == ContentType.Video && (id > 0 || (bvid != null && !bvid.isEmpty()))) {
+            terminal.enterVideoDetailPage(context, id, bvid, "video");
+        } else if ((type == ContentType.Dynamic || type == ContentType.Photo) && id > 0) {
+            terminal.enterDynamicDetailPage(context, id);
+        } else if ((type == ContentType.Article || type == ContentType.Opus) && id > 0) {
+            terminal.enterOpusDetailPage(context, id);
+        } else if (url != null && !url.isEmpty()) {
+            LinkUrlUtil.handleWebURL(context, url);
+        } else {
+            MsgUtil.showMsg(context.getString(R.string.reply_source_page_unavailable));
+        }
+    }
+
     private void onPullDataFailed(Exception e) {
         MsgUtil.err(e);
         refreshLayout.setRefreshing(false);
+        if (replyAdapter == null && getIntent().getBooleanExtra(EXTRA_SHOW_SOURCE_PAGE, false)) {
+            showReplyPreview();
+        }
     }
 
     private void continueLoading() {
@@ -221,18 +288,22 @@ public class ReplyInfoActivity extends BaseActivity {
             CenterThreadPool.observe(future, (result) -> {
                 if (result != -1) {
                     runOnUiThread(() -> {
-                        replyList.clear();
+                        if (replyList == null) replyList = new ArrayList<>();
+                        else replyList.clear();
                         replyList.add(0, rootReply);
                         replyList.addAll(list);
                         if (replyAdapter == null) {
                             replyAdapter = new ReplyAdapter(this, replyList, oid, rpid, type.getTypeCode(), sort, up_mid);
                             replyAdapter.setHighlightRpid(seekReply);
                             replyAdapter.isDetail = true;
+                            replyAdapter.isManager = isManager;
                             setOnSortSwitch();
+                            recyclerView.setLayoutManager(new CustomLinearManager(this));
                             recyclerView.setAdapter(replyAdapter);
                         } else {
                             replyAdapter.notifyDataSetChanged();
                         }
+                        findViewById(R.id.emptyTip).setVisibility(View.GONE);
                         scrollToHighlightedReply();
                         refreshLayout.setRefreshing(false);
                     });
@@ -269,7 +340,7 @@ public class ReplyInfoActivity extends BaseActivity {
     @Subscribe(threadMode = ThreadMode.MAIN)
     public void onReplyStateChanged(ReplyStateEvent event) {
         if (replyAdapter != null) replyAdapter.applyReplyState(event);
-        if (event.state.deleted && event.state.account == com.RobinNotBad.BiliClient.util.ReplyStateSync.account()
+        if (type != null && event.state.deleted && event.state.account == com.RobinNotBad.BiliClient.util.ReplyStateSync.account()
                 && event.state.oid == oid && event.state.type == type.getTypeCode() && event.state.rpid == rpid) finish();
     }
 

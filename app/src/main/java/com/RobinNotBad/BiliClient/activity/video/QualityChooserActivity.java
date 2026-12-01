@@ -29,7 +29,7 @@ public class QualityChooserActivity extends BaseActivity {
 
     /** Keeps fetching stream data separate from committing a download task. */
     public static class DownloadSource {
-        public void loadVideo(PlayerData data) throws Exception { PlayerApi.getVideo(data, true); }
+        public void loadVideo(PlayerData data) throws Exception { PlayerApi.getDownloadQualities(data); }
         public void loadAudio(PlayerData data) throws Exception { PlayerApi.getAudioForDownload(data); }
         public void enqueueVideo(VideoInfo info, int page, int qn) throws Exception { PlayerApi.startDownloading(info, page, qn); }
         public void enqueueAudio(VideoInfo info, int page, String url) throws Exception { PlayerApi.startDownloadingAudioOnly(info, page, 0, url); }
@@ -39,7 +39,7 @@ public class QualityChooserActivity extends BaseActivity {
         super.onCreate(state);
         setContentView(R.layout.activity_simple_list);
         RecyclerView list = findViewById(R.id.recyclerView);
-        findViewById(R.id.top).setOnClickListener(view -> { setResult(RESULT_CANCELED); finish(); });
+        setTopbarBackAction(() -> { setResult(RESULT_CANCELED); finish(); });
         ((TextView) findViewById(R.id.pageName)).setText("请选择清晰度");
         long aid = getIntent().getLongExtra("aid", 0);
         String bvid = getIntent().getStringExtra("bvid");

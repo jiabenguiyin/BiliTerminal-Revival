@@ -77,6 +77,7 @@ import com.RobinNotBad.BiliClient.model.Subtitle;
 import com.RobinNotBad.BiliClient.model.SubtitleLink;
 import com.RobinNotBad.BiliClient.model.ViewPoint;
 import com.RobinNotBad.BiliClient.player.DanmakuWindowLoader;
+import com.RobinNotBad.BiliClient.player.PlayerInfoOverlay;
 import com.RobinNotBad.BiliClient.player.DanmakuLoadPolicy;
 import com.RobinNotBad.BiliClient.player.CollectionPlaybackQueue;
 import com.RobinNotBad.BiliClient.player.CollectionPlaybackSource;
@@ -85,6 +86,7 @@ import com.RobinNotBad.BiliClient.player.CachedPlaybackItem;
 import com.RobinNotBad.BiliClient.util.DanmakuXmlCounter;
 import com.RobinNotBad.BiliClient.util.RequestCancellation;
 import com.RobinNotBad.BiliClient.service.PlaybackKeepAliveService;
+import com.RobinNotBad.BiliClient.ui.TopbarBack;
 import com.RobinNotBad.BiliClient.ui.widget.BatteryView;
 import com.RobinNotBad.BiliClient.ui.widget.HighEnergyProgressBar;
 import com.RobinNotBad.BiliClient.ui.widget.recycler.CustomLinearManager;
@@ -123,6 +125,7 @@ import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -135,6 +138,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Timer;
 import java.util.TimerTask;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.Inflater;
 
@@ -165,6 +169,13 @@ import com.RobinNotBad.BiliClient.player.UnifiedDashPlayer;
 import com.RobinNotBad.BiliClient.player.UnifiedDashPlayerFactory;
 
 public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedListener {
+    public static final String EXTRA_DETAIL_LISTEN_TOKEN = "detail_listen_token";
+    public static final String EXTRA_PLAYBACK_REPLACED = "playback_replaced";
+    private static WeakReference<PlayerActivity> detailListeningOwner = new WeakReference<>(null);
+    private WeakReference<Activity> listeningDetail;
+    private String detailListeningToken;
+    private boolean detailListeningPending;
+    private boolean playbackReplaced;
     private static final long PLAYBACK_STALL_TIMEOUT_MS = 6000L;
     private static final long PLAYBACK_STALL_CHECK_INTERVAL_MS = 1000L;
     private static final long PLAYBACK_PRIMARY_TIMEOUT_MS = 20_000L;
@@ -444,13 +455,103 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
     private InteractionVideoData.InteractionQuestion currentQuestion = null;
     private boolean questionShown = false;
     private LinearLayout interactionChoiceLayout;
+    private View interactionTimerBar;
+    private long interactionTimeLeft, interactionDeadline;
+    private final Runnable interactionTick = this::updateInteractionCountdown;
+    private boolean interactionTransitionPending;
+    private final ArrayList<InteractionCheckpoint> interactionTrail = new ArrayList<>();
     private InteractionProgressStore.Snapshot interactionRestoreSnapshot;
+    private static final class InteractionCheckpoint {
+        final String title;
+        final InteractionProgressStore.Snapshot progress;
+
+        InteractionCheckpoint(String title, InteractionProgressStore.Snapshot progress) {
+            this.title = title;
+            this.progress = progress;
+        }
+    }
     private long lastInteractionSaveAt = 0L;
+    private PlayerInfoOverlay infoOverlay;
+    private com.RobinNotBad.BiliClient.player.AudioPlaybackPanel audioPanel;
+    private final Runnable toolbarBoundsUpdate=this::applyRightToolbarBounds;
+    private boolean roundSideControlsPositioned;
+    private final Runnable expandedMenuBoundsUpdate=this::applyExpandedMenuBounds;
+    private long audioSleepDeadline;
+    private final Runnable audioSleepCheck=()->{
+        if(destroyed||audioSleepDeadline<=0)return;
+        long remaining=audioSleepDeadline-SystemClock.elapsedRealtime();
+        if(remaining>0){mainHandler.postDelayed(this.audioSleepCheck,remaining);return;}
+        audioSleepDeadline=0;setMediaPlaying(false);if(isPlaying)playerPause();updateAudioDashboard();
+        MsgUtil.showMsg("已到定时停止时间");
+    };
 
     @Override
     public void onBackPressed() {
-        if (!SharedPreferencesUtil.getBoolean("back_disable", false))
-            super.onBackPressed();
+        if (SharedPreferencesUtil.getBoolean("back_disable", false) || unlockOnBack() || listenOnDetail()) return;
+        super.onBackPressed();
+    }
+
+    @Override public boolean onKeyLongPress(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK && !SharedPreferencesUtil.getBoolean("back_disable", false)) {
+            if (!unlockOnBack()) BiliTerminal.returnHome(this);
+            return true;
+        }
+        return super.onKeyLongPress(keyCode, event);
+    }
+
+    private boolean unlockOnBack() {
+        if (!screenLocked) return false;
+        setScreenLocked(false);
+        return true;
+    }
+
+    private boolean listenOnDetail() {
+        if (detailListeningPending) {
+            detailListeningPending = false;
+            return false;
+        }
+        if (!SharedPreferencesUtil.getBoolean(SharedPreferencesUtil.PLAYER_LISTEN_ON_DETAIL, false)
+                || !isOnlineVideo || isLiveMode || bangumiPlayback || aid <= 0 || !isPrepared
+                || !isPlaying || ijkPlayer == null || screenLocked || playbackSwitchInFlight
+                || interactionGraphVersion > 0 || interactionTransitionPending || isFinishing()) return false;
+        if (!isAudioOnlyMode) {
+            if (!hasDashAudio()) {
+                // Changing track mode may recreate the decoder. Wait for it to
+                // prepare before the detail page takes window focus.
+                foregroundRestorePosition = Math.max(0L, ijkPlayer.getCurrentPosition());
+                detailListeningPending = true;
+            }
+            toggleAudioOnlyMode();
+            if (detailListeningPending) return true;
+        }
+        openListeningDetail();
+        return true;
+    }
+
+    private void openListeningDetail() {
+        if (destroyed || isFinishing() || !isActivityVisible || !isAudioOnlyMode || !isPlaying
+                || detailListeningToken != null) return;
+        detailListeningToken = UUID.randomUUID().toString();
+        detailListeningOwner = new WeakReference<>(this);
+        startActivity(new Intent(this, com.RobinNotBad.BiliClient.activity.video.info.VideoInfoActivity.class)
+                .putExtra("aid", aid)
+                .putExtra(EXTRA_DETAIL_LISTEN_TOKEN, detailListeningToken));
+    }
+
+    public static PlayerActivity findDetailListeningPlayer(String token) {
+        PlayerActivity player = detailListeningOwner.get();
+        return player != null && token != null && token.equals(player.detailListeningToken)
+                && !player.destroyed && !player.isFinishing() ? player : null;
+    }
+
+    public void bindListeningDetail(Activity detail) {
+        listeningDetail = new WeakReference<>(detail);
+    }
+
+    private void clearDetailListening() {
+        detailListeningToken = null;
+        listeningDetail = null;
+        if (detailListeningOwner.get() == this) detailListeningOwner.clear();
     }
 
     @Override
@@ -734,6 +835,12 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
             finish();
             return;
         }
+        PlayerActivity previousListener = detailListeningOwner.get();
+        if (previousListener != null && previousListener != this && !previousListener.destroyed
+                && !previousListener.isFinishing()) {
+            previousListener.playbackReplaced = true;
+            previousListener.finish();
+        }
 
         initUI();
         if (screen_landscape && useSoftwarePlayerRotation()) softwareRotate();
@@ -785,6 +892,10 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
 
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         mainHandler = new Handler(Looper.getMainLooper());
+        if(savedInstanceState!=null){
+            audioSleepDeadline=savedInstanceState.getLong("audio_sleep_deadline",0);
+            if(audioSleepDeadline>0)mainHandler.post(audioSleepCheck);
+        }
 
         setVideoGestures();
         autohideReset();
@@ -843,7 +954,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                 loadHighEnergyData();
             }
 
-            if (!destroyed && isOnlineVideo && aid > 0 && cid > 0 && SharedPreferencesUtil.getBoolean("player_show_viewpoints", false)) {
+            if (!destroyed && isOnlineVideo && aid > 0 && cid > 0 && SharedPreferencesUtil.getBoolean("player_show_viewpoints", true)) {
                 loadViewPoints();
             }
 
@@ -859,7 +970,14 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
     private void findview() {
         layout_control = findViewById(R.id.control_layout);
         layout_top = findViewById(R.id.top);
+        infoOverlay = new PlayerInfoOverlay(findViewById(R.id.interaction_values_scroll),
+                findViewById(R.id.interaction_values), findViewById(R.id.player_chapter_list), position -> {
+                    if (destroyed || screenLocked || isLiveMode) return;
+                    seekToPosition(position);
+                    autohideReset();
+                });
         right_control = findViewById(R.id.right_control);
+        applyPlayerMargins(right_control,0,0,playerDp(4),0);
         right_second = findViewById(R.id.right_second);
         layout_card_bg = findViewById(R.id.card_bg);
         card_subtitle = findViewById(R.id.subtitle_card);
@@ -878,6 +996,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         btn_loop = findViewById(R.id.loop_btn);
         btn_rotate = findViewById(R.id.rotate_btn);
         btn_menu = findViewById(R.id.menu_btn);
+        findViewById(R.id.interaction_rewind_btn).setOnClickListener(view -> showInteractionRewind());
         btn_danmaku_send = findViewById(R.id.danmaku_send_btn);
         btn_subtitle = findViewById(R.id.subtitle_btn);
         btn_audio_only = findViewById(R.id.audio_only_btn);
@@ -900,7 +1019,14 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         text_speed = findViewById(R.id.text_speed);
         longPressSpeedHint = findViewById(R.id.long_press_speed_hint);
         layout_control.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
-                updateExpandedMenuBounds());
+                {updateRightToolbarBounds();updateExpandedMenuBounds();updateAudioDashboard();});
+        findViewById(R.id.bottom_control).addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->updateRightToolbarBounds());
+        layout_top.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{updateRightToolbarBounds();updateAudioDashboard();});
+        text_speed.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->updateRightToolbarBounds());
+        btn_lock.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->updateRightToolbarBounds());
+        btn_menu.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->updateExpandedMenuBounds());
+        right_second.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->updateExpandedMenuBounds());
+        findViewById(R.id.right_toolbar_scroll).getViewTreeObserver().addOnScrollChangedListener(this::updateExpandedMenuBounds);
         layout_speed = findViewById(R.id.layout_speed);
         seekbar_speed = findViewById(R.id.seekbar_speed);
         text_newspeed = findViewById(R.id.text_newspeed);
@@ -910,6 +1036,22 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         text_subtitle = findViewById(R.id.text_subtitle);
         text_audio_title = findViewById(R.id.audio_title);
         text_audio_subtitle = findViewById(R.id.audio_subtitle);
+        audioPanel=findViewById(R.id.audio_panel);
+        findViewById(R.id.round_menu_btn).setOnClickListener(v->showCompactPlayerTools());
+        audioPanel.setActions(new com.RobinNotBad.BiliClient.player.AudioPlaybackPanel.Actions(){
+            public void play(){if(!screenLocked&&isPrepared&&!playbackSwitchInFlight)setMediaPlaying(!desiredMediaPlaying());}
+            public void seek(long position){if(!screenLocked&&isPrepared&&!playbackSwitchInFlight)seekToPosition(position);}
+            public void skip(boolean next){if(!screenLocked)skipPlaybackItem(next);}
+            public void more(){showAudioOptions();}
+            public void controls(){if(screenLocked)return;if(layout_top.getVisibility()==View.VISIBLE)hidecon.run();else showcon();}
+            public boolean hold(float x,float y){
+                if(screenLocked||!isPrepared||!isPlaying||playbackSwitchInFlight)return false;
+                lastSurfaceX=x;lastSurfaceY=y;gesture_click_disabled=false;surfaceClickCancelled=false;multiTouchGesture=false;
+                return layout_control.performLongClick();
+            }
+            public void holdTouch(MotionEvent event){handleLongPressSwitch(event);}
+            public void releaseHold(){stopLongPressSpeed();longPressSwitchSequence=false;gesture_click_disabled=false;}
+        });
         swipe_seek_hint = findViewById(R.id.swipe_seek_hint);
     }
 
@@ -1360,7 +1502,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
     }
 
     private boolean isVideoZoomed() {
-        return scaleGestureListener != null
+        return !isAudioOnlyMode && scaleGestureListener != null
                 && (scaleGestureListener.can_reset
                 || layout_video != null && Math.abs(layout_video.getScaleX() - 1f) > 0.01f);
     }
@@ -1403,6 +1545,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
             lockedDebugVisibility = btn_debug.getVisibility();
 
             screenLocked = true;
+            updatePlayerInfoOverlay();
             if (segmentSkipButton != null) segmentSkipButton.setVisibility(View.GONE);
             layout_control.removeCallbacks(hidecon);
             layout_card_bg.setVisibility(View.GONE);
@@ -1887,6 +2030,12 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                 SharedPreferencesUtil.PLAYER_SCREEN_LOCK, true) ? View.VISIBLE : View.GONE);
         positionPlaybackSpeedLabel();
         layout_top.setVisibility(View.VISIBLE);
+        if(isAudioOnlyMode){
+            right_control.setVisibility(View.GONE);bottom_buttons.setVisibility(View.GONE);
+            seekbar_progress.setVisibility(View.GONE);text_progress.setVisibility(View.GONE);text_online.setVisibility(View.GONE);
+            updateAudioDashboard();autohideReset();return;
+        }
+        text_progress.setVisibility(View.VISIBLE);
         bottom_buttons.setVisibility(View.VISIBLE);
         seekbar_progress.setVisibility(View.VISIBLE);
         seekbar_progress.setEnabled(false);
@@ -1895,6 +2044,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
             text_speed.setVisibility(View.VISIBLE);
             updateDebugButtonVisibility();
         }
+        if(isAudioOnlyMode)text_speed.setVisibility(View.GONE);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             batteryView.setPower(batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY));
         }
@@ -1907,6 +2057,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
 
         autohideReset();
         refreshSegmentSkipPosition();
+        updatePlayerInfoOverlay();
     }
 
     private final Runnable progressbarEnable = () -> seekbar_progress.setEnabled(true);
@@ -1917,12 +2068,15 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         btn_lock.setVisibility(View.GONE);
         right_control.setVisibility(View.GONE);
         layout_top.setVisibility(View.GONE);
+        updateAudioDashboard();
+        updatePlayerInfoOverlay();
         bottom_buttons.setVisibility(View.GONE);
         seekbar_progress.setVisibility(View.GONE);
         if (isPrepared && (!isAudioOnlyMode)) {
             text_speed.setVisibility(View.GONE);
             btn_debug.setVisibility(View.GONE);
         }
+        if(isAudioOnlyMode)text_speed.setVisibility(View.GONE);
         if (screen_round) {
             text_progress.setGravity(Gravity.CENTER);
             text_progress.setPadding(0, 0, 0, ToolsUtil.dp2px(8f));
@@ -2511,20 +2665,11 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
             if (destroyed || iMediaPlayer != ijkPlayer || playbackCompleted || playbackSwitchInFlight) return;
             finishWatching = true;
             
-            if (interactionData != null && interactionData.edges != null && 
-                interactionData.edges.questions != null && !questionShown) {
-                checkEndInteractionQuestions();
-                    if (questionShown) {
-                        playbackCompleted = false;
-                        isPlaying = false;
-                        pausePlaybackPlayers();
-                        stopBackgroundPlaybackService();
-                    if (isDanmakuRenderingEnabled()) {
-                        mDanmakuView.pause();
-                    }
-                    btn_control.setImageResource(R.drawable.btn_player_play);
-                    return;
-                }
+            checkInteractionQuestions(video_all, true);
+            if (questionShown || interactionTransitionPending) {
+                playerPause();
+                stopBackgroundPlaybackService();
+                return;
             }
             
             boolean collectionEnded = false;
@@ -2877,6 +3022,13 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
 
         btn_control.setOnClickListener(view -> controlVideo());
         btn_subtitle.setOnClickListener(view -> CenterThreadPool.run(() -> downSubtitle(true)));
+        if (detailListeningPending) {
+            mainHandler.post(() -> {
+                if (!detailListeningPending) return;
+                detailListeningPending = false;
+                openListeningDetail();
+            });
+        }
     }
 
     private void showLoadingSpeed() {
@@ -3137,7 +3289,9 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                     final long tickCid = cid;
                     runOnUiThread(() -> {
                         if (destroyed || tickCid != cid) return;
+                        checkInteractionQuestions(acceptedPosition, false);
                         updateSegmentSkip(acceptedPosition);
+                        updateAudioDashboard();
                         if (lastPgcSave < 0 || now - lastPgcSave >= 5000) {
                             savePgcProgress(acceptedPosition); lastPgcSave = now;
                         }
@@ -3959,6 +4113,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         }
         if (btn_control != null)
             btn_control.setImageResource(R.drawable.btn_player_play);
+        updateAudioDashboard();
         if (mediaSession != null) {
             updateMediaSessionPlaybackState();
         }
@@ -3982,6 +4137,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         }
         if (btn_control != null)
             btn_control.setImageResource(R.drawable.btn_player_pause);
+        updateAudioDashboard();
         if (mediaSession != null) {
             updateMediaSessionPlaybackState();
         }
@@ -4409,6 +4565,8 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
     @Override
     protected void onPause() {
         super.onPause();
+        detailListeningPending = false;
+        pauseInteractionCountdown();
         try { if (isPrepared && ijkPlayer != null) savePgcProgress(Math.max(0, ijkPlayer.getCurrentPosition())); }
         catch (RuntimeException ignored) { }
         stopLongPressSpeed();
@@ -4430,7 +4588,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                 ordinaryBackgroundPlaybackEnabled(),
                 isAudioOnlyMode,
                 isPlaying,
-                backgroundLeaveRequested,
+                backgroundLeaveRequested || detailListeningToken != null,
                 isScreenOff()
         );
         backgroundLeaveRequested = false;
@@ -4446,6 +4604,12 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
     @Override
     protected void onResume() {
         super.onResume();
+        if (detailListeningToken != null) {
+            Activity detail = listeningDetail == null ? null : listeningDetail.get();
+            clearDetailListening();
+            if (detail != null && !detail.isFinishing()) detail.finish();
+        }
+        updatePlayerInfoOverlay();
         applyPlaybackGain();
         updateSeekButtons();
         refreshSegmentSkipPosition();
@@ -4453,6 +4617,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         refreshCollectionPlaybackSettings();
         boolean returningFromBackgroundPlayback = backgroundPlaybackActive;
         isActivityVisible = true;
+        resumeInteractionCountdown();
         backgroundLeaveRequested = false;
         backgroundPlaybackActive = false;
         backgroundTransitionSuppressed = false;
@@ -4494,7 +4659,11 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
 
     @Override
     protected void onDestroy() {
+        clearDetailListening();
         cancelPendingSingleTap();
+        if(layout_control!=null)layout_control.removeCallbacks(toolbarBoundsUpdate);
+        if(layout_control!=null)layout_control.removeCallbacks(expandedMenuBoundsUpdate);
+        hideInteractionChoices();
         Logu.v("结束");
         stopHardwareVolumeRepeat();
         if (eventBusInit) {
@@ -4505,6 +4674,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         favoriteGeneration++;
         playbackSwitchGeneration++;
         if (playbackOptionsMenu != null) playbackOptionsMenu.dismiss();
+        if(mainHandler!=null)mainHandler.removeCallbacks(audioSleepCheck);
         stopDanmakuLoading();
         onLongClick = false;
         danmakuPausedByBuffering = false;
@@ -4762,6 +4932,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
     }
 
     private void updateMediaSessionPlaybackState() {
+        updateAudioDashboard();
         if (mediaSession == null) {
             return;
         }
@@ -4879,6 +5050,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         // inside the row squeezes and shifts every playback/volume hit target.
         applyPlayerPadding(bottom_buttons, 0, 0, 0, 0);
         applyPlayerPadding(layout_card_bg, playerSafeLeft, playerSafeTop, playerSafeRight, playerSafeBottom);
+        updateRightToolbarBounds();
         updateExpandedMenuBounds();
     }
 
@@ -5016,7 +5188,10 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         if ((!SharedPreferencesUtil.getBoolean("player_show_online", false)) || aid == 0 || cid == 0)
             text_online.setVisibility(View.GONE);
 
-        layout_top.setOnClickListener(view -> finish());
+        TopbarBack.bind(layout_top, text_title, () -> {
+            if (!listenOnDetail()) finish();
+        });
+        layout_top.setOnLongClickListener(view -> { BiliTerminal.returnHome(this); return true; });
 
         RelativeLayout.LayoutParams params = new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT);
@@ -5079,7 +5254,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                 right_second.setVisibility(View.GONE);
                 btn_menu.setImageResource(R.mipmap.morehide);
             } else {
-                if (expandedMenuAvailableWidth() < playerDp(32)) {
+                if (expandedMenuAvailableWidth() < playerDp(32)||compactPlayerToolsNeeded()) {
                     showCompactPlayerTools();
                     return;
                 }
@@ -5344,6 +5519,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
             saveLocalPlaybackProgress(boundedPosition);
             savePgcProgress(boundedPosition);
             updateSegmentSkip(boundedPosition);
+            updateAudioDashboard();
         }
     }
 
@@ -5405,6 +5581,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
             CenterThreadPool.run(() -> {
                 try {
                     runOnUiThread(() -> {
+                        if (destroyed || isFinishing()) return;
                         if (isDanmakuRenderingEnabled()) {
                             mDanmakuView.pause();
                         }
@@ -5426,6 +5603,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                     Thread.sleep(100);
 
                     runOnUiThread(() -> {
+                        if (destroyed || isFinishing()) return;
                         ijkPlayer = createMediaPlayer();
                         progress_history = currentPosition;
 
@@ -5433,6 +5611,8 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                     });
                 } catch (Exception e) {
                     runOnUiThread(() -> {
+                        if (destroyed || isFinishing()) return;
+                        detailListeningPending = false;
                         MsgUtil.showMsg("切换失败，请重试");
                         isAudioOnlyMode = oldMode;
                         // 不保存状态
@@ -5463,8 +5643,122 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         }
     }
 
+    private boolean roundPlayerDisplay(){
+        return screen_round||Build.VERSION.SDK_INT>=23&&getResources().getConfiguration().isScreenRound();
+    }
+
+    private void updateAudioDashboard(){
+        if(audioPanel==null||!isAudioOnlyMode||destroyed)return;
+        if(Looper.myLooper()!=Looper.getMainLooper()){
+            if(mainHandler!=null)mainHandler.post(this::updateAudioDashboard);
+            return;
+        }
+        if(!screenLocked)btn_lock.setVisibility(View.GONE);
+        boolean previous=hasMultiplePages()&&currentPageIndex>0;
+        boolean next=hasMultiplePages()&&currentPageIndex+1<pagenames.size();
+        String queue="";
+        if(hasMultiplePages())queue=" · P"+(currentPageIndex+1)+"/"+pagenames.size();
+        if(collectionPlaybackActive()){
+            long key=currentQueueKey();
+            queue+=" · "+(cachedPlaybackSnapshot!=null?"歌单":"列表")+(collectionQueue.indexOf(key)+1)+"/"+collectionQueue.size()
+                    +(favoriteSession!=null&&!favoriteSession.bottom?"+":"");
+            previous|=collectionQueue.previousForUser(key,collectionPlaybackOrder)>0
+                    ||favoriteSession!=null&&!favoriteSession.bottom&&collectionPlaybackOrder==CollectionPlaybackQueue.REVERSE;
+            next|=collectionQueue.canSkipNext(key,collectionPlaybackOrder)
+                    ||favoriteSession!=null&&!favoriteSession.bottom&&collectionPlaybackOrder!=CollectionPlaybackQueue.REVERSE;
+        }
+        String state=playbackSwitchInFlight?"正在切换":!isPrepared?"准备中":playbackCompleted?"播放结束"
+                :isPlaying&&(videoTrackBuffering||audioTrackBuffering)?"缓冲中":isPlaying?"正在播放":"已暂停";
+        String timer=audioSleepDeadline>0?" · "+Math.max(1,(audioSleepDeadline-SystemClock.elapsedRealtime()+59999)/60000)+"分钟后停止":"";
+        audioPanel.update(videoTitle==null||videoTitle.isEmpty()?getAudioOnlyModeName():videoTitle,
+                state+" · "+currentPlaybackSpeed+"×"+queue+timer,video_now,video_all,isPlaying,isPrepared&&!playbackSwitchInFlight,
+                screenLocked,previous&&!playbackSwitchInFlight&&!favoritePaging,next&&!playbackSwitchInFlight&&!favoritePaging);
+        audioPanel.setCover(getIntent().getStringExtra("cover"));
+        View root=findViewById(R.id.root_layout);
+        audioPanel.fit(root.getWidth(),root.getHeight(),layout_top.getVisibility()==View.VISIBLE?layout_top.getBottom():0,
+                playerSafeLeft,playerSafeTop,playerSafeRight,playerSafeBottom,roundPlayerDisplay());
+    }
+
+    private void showAudioOptions(){
+        if(screenLocked||destroyed)return;
+        if(playbackOptionsMenu!=null)playbackOptionsMenu.dismiss();
+        playbackOptionsMenu=new com.RobinNotBad.BiliClient.player.PlayerOptionsMenu(this,audioPanel);
+        playbackOptionsMenu.getMenu().add(0,1,0,"倍速："+currentPlaybackSpeed+"×");
+        playbackOptionsMenu.getMenu().add(0,2,1,"播放列表").setEnabled(hasMultiplePages()||collectionPlaybackActive());
+        playbackOptionsMenu.getMenu().add(0,3,2,"定时停止");
+        if(!isLocalAudioFile)playbackOptionsMenu.getMenu().add(0,4,3,"返回视频画面");
+        playbackOptionsMenu.getMenu().add(0,5,4,"锁定播放器");
+        playbackOptionsMenu.getMenu().add(0,6,5,"音量−");
+        playbackOptionsMenu.getMenu().add(0,7,6,"音量+");
+        playbackOptionsMenu.getMenu().add(0,8,7,"更多播放功能");
+        playbackOptionsMenu.setOnMenuItemClickListener(item->{
+            if(screenLocked)return true;
+            if(item.getItemId()==1)showAudioSpeeds();
+            else if(item.getItemId()==2)showAudioQueue();
+            else if(item.getItemId()==3)showAudioSleepOptions();
+            else if(item.getItemId()==4)toggleAudioOnlyMode();
+            else if(item.getItemId()==5)setScreenLocked(true);
+            else if(item.getItemId()==8)showCompactPlayerTools();
+            else changeVolume(item.getItemId()==7);
+            return true;
+        });playbackOptionsMenu.show();
+    }
+    private void showAudioSpeeds(){
+        playbackOptionsMenu=new com.RobinNotBad.BiliClient.player.PlayerOptionsMenu(this,audioPanel);
+        for(int i=0;i<speed_values.length;i++)playbackOptionsMenu.getMenu().add(0,i+1,i,speed_values[i]+"×")
+                .setCheckable(true).setChecked(Math.abs(currentPlaybackSpeed-speed_values[i])<.01f);
+        playbackOptionsMenu.setOnMenuItemClickListener(item->{
+            if(!screenLocked){int i=item.getItemId()-1;seekbar_speed.setProgress(i);
+                text_speed.setText(speed_strs[i]);text_newspeed.setText(speed_strs[i]);setPlaybackSpeed(speed_values[i]);updateAudioDashboard();}
+            return true;
+        });playbackOptionsMenu.show();
+    }
+    private void showAudioQueue(){
+        int index=hasMultiplePages()?currentPageIndex:collectionPlaybackActive()?collectionQueue.indexOf(currentQueueKey()):0;
+        showAudioQueue(Math.max(0,index/30*30));
+    }
+    private void showAudioQueue(int start){
+        final boolean parts=hasMultiplePages();
+        final long[] ids=!parts&&collectionPlaybackActive()?collectionQueue.toArray():new long[0];
+        final long sourceAid=aid,sourceCid=cid;
+        playbackOptionsMenu=new com.RobinNotBad.BiliClient.player.PlayerOptionsMenu(this,audioPanel);
+        int count=parts?pagenames.size():ids.length;
+        for(int i=start;i<Math.min(count,start+30);i++){
+            String name=parts?pagenames.get(i):cachedPlaybackSnapshot!=null&&ids[i]>0&&ids[i]<=cachedPlaybackSnapshot.items.size()
+                    ?cachedPlaybackSnapshot.items.get((int)ids[i]-1).title:"合集第"+(i+1)+"个视频";
+            playbackOptionsMenu.getMenu().add(0,i+1,i,name).setCheckable(true)
+                    .setChecked(parts?i==currentPageIndex:ids[i]==currentQueueKey());
+        }
+        if(start>0)playbackOptionsMenu.getMenu().add(0,-1,count+1,"上一页");
+        if(start+30<count)playbackOptionsMenu.getMenu().add(0,-2,count+2,"下一页");
+        playbackOptionsMenu.setOnMenuItemClickListener(item->{
+            int i=item.getItemId()-1;
+            if(screenLocked||!isPrepared||playbackSwitchInFlight||favoritePaging||sourceAid!=aid||sourceCid!=cid)return true;
+            if(item.getItemId()<0){showAudioQueue(item.getItemId()==-1?start-30:start+30);return true;}
+            if(parts&&i>=0&&i<cids.size())switchToPage(i);
+            else if(i>=0&&i<ids.length&&ids[i]!=currentQueueKey())switchPlaybackItem(ids[i],0,true,false);
+            return true;
+        });playbackOptionsMenu.show();
+    }
+    private void showAudioSleepOptions(){
+        final int[] minutes={0,15,30,60};
+        playbackOptionsMenu=new com.RobinNotBad.BiliClient.player.PlayerOptionsMenu(this,audioPanel);
+        for(int i=0;i<minutes.length;i++)playbackOptionsMenu.getMenu().add(0,i+1,i,i==0?"关闭定时停止":minutes[i]+"分钟后停止");
+        playbackOptionsMenu.setOnMenuItemClickListener(item->{
+            if(!screenLocked)setAudioSleepDelay(minutes[item.getItemId()-1]*60000L);return true;
+        });playbackOptionsMenu.show();
+    }
+    private void setAudioSleepDelay(long delay){
+        mainHandler.removeCallbacks(audioSleepCheck);
+        audioSleepDeadline=delay>0?SystemClock.elapsedRealtime()+delay:0;
+        if(delay>0)mainHandler.postDelayed(audioSleepCheck,delay);
+        updateAudioDashboard();
+        MsgUtil.showMsg(delay>0?"已设置定时停止":"已关闭定时停止");
+    }
+
     private void updateAudioOnlyUI() {
         runOnUiThread(() -> {
+            updatePlayerInfoOverlay();
             if (!isLiveMode) {
                 if (isAudioOnlyMode) {
                     stopDanmakuLoading();
@@ -5478,15 +5772,14 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                 btn_danmaku.setVisibility(View.GONE);
                 layout_video.setVisibility(View.GONE);
                 layout_audio_only.setVisibility(View.VISIBLE);
+                right_control.setVisibility(View.GONE);bottom_buttons.setVisibility(View.GONE);
+                seekbar_progress.setVisibility(View.GONE);text_progress.setVisibility(View.GONE);text_online.setVisibility(View.GONE);
                 if (mDanmakuView != null) {
                     mDanmakuView.setVisibility(View.GONE);
                 }
                 if (text_audio_title != null) {
                     String title = text_title.getText().toString();
                     text_audio_title.setText(title.isEmpty() ? getAudioOnlyModeName() : title);
-                }
-                if (text_audio_subtitle != null) {
-                    text_audio_subtitle.setText(getAudioOnlyModeName() + "，仅播放音频");
                 }
             } else {
                 // 退出听视频模式
@@ -5495,10 +5788,13 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                 btn_danmaku.setVisibility(View.VISIBLE);
                 layout_video.setVisibility(View.VISIBLE);
                 layout_audio_only.setVisibility(View.GONE);
+                text_progress.setVisibility(View.VISIBLE);
+                if(layout_top.getVisibility()==View.VISIBLE)showcon();
                 if (mDanmakuView != null && isDanmakuVisible) {
                     mDanmakuView.setVisibility(View.VISIBLE);
                 }
             }
+            updateAudioDashboard();
         });
     }
 
@@ -5686,6 +5982,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                     video_now = video_now_last = 0;
                     getIntent().putExtra("aid", aid).putExtra("cid", cid).putExtra("mid", mid)
                             .putExtra("url", playerData.videoUrl).putExtra("title", playerData.title)
+                            .putExtra("cover",playerData.cover)
                             .putExtra("audio_url", playerData.audioUrl).putExtra("danmaku", playerData.danmakuUrl)
                             .putExtra("danmaku_count", playerData.danmakuCount).putExtra("progress", restoreProgress)
                             .putExtra("currentPageIndex", currentPageIndex);
@@ -5730,13 +6027,12 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                     }
 
                     interactionData = null;
+                    interactionTrail.clear();
+                    interactionTransitionPending = false;
+                    if (infoOverlay != null) infoOverlay.setChapters(null);
+                    updatePlayerInfoOverlay();
                     currentEdgeId = 0;
-                    currentQuestion = null;
-                    questionShown = false;
-                    if (interactionChoiceLayout != null) {
-                        interactionChoiceLayout.setVisibility(View.GONE);
-                        interactionChoiceLayout.removeAllViews();
-                    }
+                    hideInteractionChoices();
 
                     ijkPlayer = createMediaPlayer();
                     mDanmakuView = findViewById(R.id.sv_danmaku);
@@ -5769,7 +6065,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                             loadHighEnergyData();
                         }
 
-                        if (!destroyed && isOnlineVideo && aid > 0 && cid > 0 && SharedPreferencesUtil.getBoolean("player_show_viewpoints", false)) {
+                        if (!destroyed && isOnlineVideo && aid > 0 && cid > 0 && SharedPreferencesUtil.getBoolean("player_show_viewpoints", true)) {
                             loadViewPoints();
                         }
 
@@ -6086,7 +6382,11 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
     private void updateCollectionPlaybackControls() {
         if (btn_collection_order == null) return;
         boolean active = collectionPlaybackActive();
-        btn_collection_order.setVisibility(active && !screenLocked ? View.VISIBLE : View.GONE);
+        int visibility = active && !screenLocked ? View.VISIBLE : View.GONE;
+        if (btn_collection_order.getVisibility() != visibility) {
+            btn_collection_order.setVisibility(visibility);
+            updateRightToolbarBounds();
+        }
         int[] icons = {R.drawable.icon_collection_sequence, R.drawable.icon_collection_shuffle,
                 R.drawable.icon_collection_repeat, R.drawable.icon_collection_reverse};
         int[] names = {R.string.collection_playback_sequential, R.string.collection_playback_shuffle,
@@ -6139,10 +6439,132 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                 - Math.max(playerDp(4), playerSafeRight));
     }
 
+    private boolean compactPlayerToolsNeeded(){
+        return roundPlayerDisplay()||right_control.getHeight()<playerDp(68);
+    }
+    private void updateRightToolbarBounds(){
+        if(layout_control==null||destroyed)return;
+        layout_control.removeCallbacks(toolbarBoundsUpdate);
+        layout_control.post(toolbarBoundsUpdate);
+    }
+    private void applyRightToolbarBounds(){
+        if(destroyed||right_control==null||layout_control.getHeight()<=0)return;
+        View more=findViewById(R.id.round_menu_btn);
+        more.setVisibility(View.GONE);
+        if(!roundPlayerDisplay()){
+            if(roundSideControlsPositioned)restoreStandardSideControls();
+            boolean visible=!screenLocked&&!isAudioOnlyMode&&layout_top.getVisibility()==View.VISIBLE;
+            right_control.setVisibility(visible?View.VISIBLE:View.GONE);return;
+        }
+        boolean visible=!screenLocked&&!isAudioOnlyMode&&layout_top.getVisibility()==View.VISIBLE;
+        right_control.setVisibility(visible?View.VISIBLE:View.GONE);
+        if(!visible)return;
+        int width=layout_control.getWidth(),height=layout_control.getHeight();
+        int top=Math.max(playerSafeTop,layout_top.getBottom());
+        View bottom=findViewById(R.id.bottom_control);
+        int end=bottom.getVisibility()==View.VISIBLE?bottom.getTop()-playerDp(4):height-playerSafeBottom;
+        int railHeight=Math.min(Math.max(playerDp(28),end-top),playerDp(144));
+        fitRoundToolbarButtons(railHeight);
+        int y=Math.max(top,Math.min((height-railHeight)/2,end-railHeight));
+        double radius=Math.min(width,height)/2d;
+        double dy=Math.min(radius,Math.max(Math.abs(y-height/2d),Math.abs(y+railHeight-height/2d)));
+        int edgeGapDp=Math.max(0,Math.min(16,SharedPreferencesUtil.getInt(
+                SharedPreferencesUtil.PLAYER_ROUND_SIDE_INSET_DP,4)));
+        int inset=Math.max(playerSafeRight,
+                (int)Math.ceil(width/2d-Math.sqrt(Math.max(0,radius*radius-dy*dy)))+playerDp(edgeGapDp));
+        RelativeLayout.LayoutParams p=(RelativeLayout.LayoutParams)right_control.getLayoutParams();
+        // Both rails use parent coordinates. Keeping BELOW/ABOVE here adds the
+        // header height again and shifts the right rail away from the left one.
+        int rightWidth=Math.max(playerDp(28),findViewById(R.id.right_toolbar_scroll).getMeasuredWidth());
+        int columnWidth=Math.max(playerDp(48),Math.max(rightWidth,text_speed.getMeasuredWidth()));
+        int axis=inset+columnWidth/2;
+        int rightMargin=axis-rightWidth/2;
+        if(right_control.getPaddingRight()!=0)right_control.setPadding(0,0,0,0);
+        if(p.height!=railHeight||p.topMargin!=y||p.rightMargin!=rightMargin
+                ||p.getRules()[RelativeLayout.BELOW]!=0||p.getRules()[RelativeLayout.ABOVE]!=0){
+            p.addRule(RelativeLayout.BELOW,0);p.addRule(RelativeLayout.ABOVE,0);
+            p.addRule(RelativeLayout.CENTER_VERTICAL,0);p.addRule(RelativeLayout.ALIGN_PARENT_TOP,RelativeLayout.TRUE);
+            p.width=ViewGroup.LayoutParams.WRAP_CONTENT;p.height=railHeight;p.topMargin=y;p.rightMargin=rightMargin;
+            if(Build.VERSION.SDK_INT>=17)p.setMarginEnd(rightMargin);
+            right_control.setLayoutParams(p);
+        }
+        int leftHeight=0,lastBottomMargin=0;
+        View[] leftControls={btn_debug,text_speed,btn_lock};
+        for(View control:leftControls)if(control.getVisibility()==View.VISIBLE){
+            RelativeLayout.LayoutParams cp=(RelativeLayout.LayoutParams)control.getLayoutParams();
+            leftHeight+=control.getMeasuredHeight()+cp.bottomMargin;
+            lastBottomMargin=cp.bottomMargin;
+        }
+        leftHeight-=lastBottomMargin;
+        int leftTop=Math.max(top,Math.min(y+(railHeight-leftHeight)/2,end-leftHeight));
+        for(View control:leftControls)if(control.getVisibility()==View.VISIBLE){
+            RelativeLayout.LayoutParams cp=(RelativeLayout.LayoutParams)control.getLayoutParams();
+            int left=axis-control.getMeasuredWidth()/2;
+            if(cp.topMargin!=leftTop||cp.leftMargin!=left||cp.getRules()[RelativeLayout.ABOVE]!=0
+                    ||cp.getRules()[RelativeLayout.CENTER_VERTICAL]!=0){
+                cp.addRule(RelativeLayout.ABOVE,0);cp.addRule(RelativeLayout.CENTER_VERTICAL,0);
+                cp.addRule(RelativeLayout.ALIGN_PARENT_TOP,RelativeLayout.TRUE);
+                cp.topMargin=leftTop;cp.leftMargin=left;
+                if(Build.VERSION.SDK_INT>=17)cp.setMarginStart(left);
+                control.setLayoutParams(cp);
+            }
+            leftTop+=control.getMeasuredHeight()+cp.bottomMargin;
+        }
+        roundSideControlsPositioned=true;
+    }
+
+    private void restoreStandardSideControls(){
+        fitRoundToolbarButtons(0);
+        RelativeLayout.LayoutParams rail=(RelativeLayout.LayoutParams)right_control.getLayoutParams();
+        rail.addRule(RelativeLayout.ALIGN_PARENT_TOP,0);
+        rail.addRule(RelativeLayout.BELOW,R.id.top);rail.addRule(RelativeLayout.ABOVE,R.id.bottom_control);
+        rail.height=ViewGroup.LayoutParams.MATCH_PARENT;rail.topMargin=0;rail.rightMargin=playerSafeRight;
+        if(Build.VERSION.SDK_INT>=17)rail.setMarginEnd(playerSafeRight);
+        right_control.setLayoutParams(rail);
+        for(View control:new View[]{btn_debug,text_speed,btn_lock}){
+            RelativeLayout.LayoutParams cp=(RelativeLayout.LayoutParams)control.getLayoutParams();
+            cp.addRule(RelativeLayout.ALIGN_PARENT_TOP,0);cp.topMargin=0;
+            int left=control==btn_lock?playerSafeLeft:playerDp(4);
+            cp.leftMargin=left;if(Build.VERSION.SDK_INT>=17)cp.setMarginStart(left);
+            if(control==btn_lock)cp.addRule(RelativeLayout.CENTER_VERTICAL,RelativeLayout.TRUE);
+            else if(control==btn_debug)cp.addRule(RelativeLayout.ABOVE,R.id.text_speed);
+            control.setLayoutParams(cp);
+        }
+        positionPlaybackSpeedLabel();
+        roundSideControlsPositioned=false;
+    }
+
+    private void fitRoundToolbarButtons(int height) {
+        ImageButton[] buttons = {btn_danmaku, btn_rotate, btn_menu, btn_collection_order};
+        int visible = 0;
+        for (ImageButton button : buttons) if (button.getVisibility() == View.VISIBLE) visible++;
+        // Condense the rail when chapters take part of the screen. Keep it
+        // scrollable if the available space would make the controls too small.
+        int maxButtonHeight = height > 0 && visible > 0
+                ? Math.max(playerDp(22), height / visible) : Integer.MAX_VALUE;
+        for (ImageButton button : buttons) {
+            ViewGroup.LayoutParams params = button.getLayoutParams();
+            int normalHeight = params.width;
+            int fittedHeight = Math.min(normalHeight, maxButtonHeight);
+            if (params.height != fittedHeight) {
+                params.height = fittedHeight;
+                button.setLayoutParams(params);
+            }
+            if (button != btn_collection_order) {
+                button.setScaleType(fittedHeight < normalHeight ? ImageView.ScaleType.FIT_CENTER : ImageView.ScaleType.FIT_XY);
+            }
+        }
+    }
+
     private void updateExpandedMenuBounds() {
+        if(layout_control==null||destroyed||!menu_opened)return;
+        layout_control.removeCallbacks(expandedMenuBoundsUpdate);
+        layout_control.post(expandedMenuBoundsUpdate);
+    }
+    private void applyExpandedMenuBounds() {
         if (right_second == null || !menu_opened || screenLocked || layout_control.getWidth() <= 0) return;
         int available = expandedMenuAvailableWidth();
-        if (available < playerDp(32)) {
+        if (available < playerDp(32)||compactPlayerToolsNeeded()) {
             right_second.setVisibility(View.GONE);
             menu_opened = false;
             btn_menu.setImageResource(R.mipmap.morehide);
@@ -6152,9 +6574,21 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         View content = findViewById(R.id.right_second_container);
         content.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        ViewGroup.LayoutParams params = right_second.getLayoutParams();
+        android.widget.LinearLayout.LayoutParams params = (android.widget.LinearLayout.LayoutParams)right_second.getLayoutParams();
         int width = Math.min(available, content.getMeasuredWidth());
-        if (params.width != width) { params.width = width; right_second.setLayoutParams(params); }
+        if (params.width != width) {
+            params.width = width;
+            right_second.setLayoutParams(params);
+        }
+        ViewGroup column = (ViewGroup) btn_menu.getParent();
+        View toolbar = (View) column.getParent();
+        // Use the rail's coordinates so software rotation and scrolling do not move the anchor.
+        float anchor = toolbar.getTop() + column.getTop() - toolbar.getScrollY()
+                + btn_menu.getTop() + btn_menu.getHeight() / 2f;
+        int minTop = right_control.getPaddingTop();
+        int maxTop = right_control.getHeight() - right_control.getPaddingBottom() - right_second.getHeight();
+        float top = Math.max(minTop, Math.min(anchor - right_second.getHeight() / 2f, maxTop));
+        right_second.setTranslationY(top - right_second.getTop());
     }
 
     private void showCompactPlayerTools() {
@@ -6164,10 +6598,12 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         playbackOptionsMenu = new com.RobinNotBad.BiliClient.player.PlayerOptionsMenu(this, btn_menu);
         playbackOptionsMenu.setOnDismissListener(this::autohideReset);
         int[] ids = {R.id.danmaku_send_btn, R.id.subtitle_btn, R.id.loop_btn, R.id.audio_only_btn,
-                R.id.auto_next_btn, R.id.viewpoint_btn, R.id.seek_back_btn, R.id.seek_forward_btn};
+                R.id.auto_next_btn, R.id.viewpoint_btn, R.id.seek_back_btn, R.id.seek_forward_btn,R.id.danmaku_btn,R.id.rotate_btn,
+                R.id.collection_order_btn,R.id.button_quality,R.id.interaction_rewind_btn};
         int seconds = com.RobinNotBad.BiliClient.player.PlaybackVolume.seekSeconds(SharedPreferencesUtil.getInt(
                 com.RobinNotBad.BiliClient.player.PlaybackVolume.SEEK_SECONDS, 10));
-        String[] labels = {"发送弹幕", "字幕", "循环播放", "听视频模式", "分P自动连播", "视频看点", "快退"+seconds+"秒", "快进"+seconds+"秒"};
+        String[] labels = {"发送弹幕", "字幕", "循环播放", "听视频模式", "分P自动连播", "视频看点", "快退"+seconds+"秒", "快进"+seconds+"秒","弹幕开关","旋转画面",
+                String.valueOf(btn_collection_order.getContentDescription()),"画质与连播设置",getString(R.string.player_interaction_rewind)};
         for (int i = 0; i < ids.length; i++) if (findViewById(ids[i]).getVisibility() == View.VISIBLE)
             playbackOptionsMenu.getMenu().add(0, 100 + i, i, labels[i]);
         playbackOptionsMenu.setOnMenuItemClickListener(item -> {
@@ -6231,6 +6667,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         state.putInt("manual_playback_quality",manualPlaybackQuality);
         state.putBoolean("explicit_online_enabled", explicitOnlineEnabled);
         state.putBoolean("cached_user_audio_only", cachedUserAudioOnlyMode);
+        state.putLong("audio_sleep_deadline",audioSleepDeadline);
         if (collectionQueue != null && favoritePlaybackToken == null) {
             state.putLong("collection_id", collectionQueue.collectionId);
             state.putLongArray("collection_aids", collectionQueue.toArray());
@@ -6362,22 +6799,20 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
     private ViewPointAdapter viewPointAdapter;
 
     private void loadViewPoints() {
+        final long requestedAid = aid, requestedCid = cid;
         CenterThreadPool.run(() -> {
             try {
                 Logu.d("视频分段", "开始加载分段数据 aid=" + aid + " cid=" + cid);
-                viewPoints = PlayerApi.getViewPoints(aid, cid);
-
-                if (viewPoints != null && !viewPoints.isEmpty()) {
-                    runOnUiThread(() -> {
-                        if (!destroyed && btn_viewpoint != null) {
-                            btn_viewpoint.setVisibility(View.VISIBLE);
-                            btn_viewpoint.setOnClickListener(view -> showViewPointSelectorCard());
-                            Logu.d("视频分段", "成功加载 " + viewPoints.size() + " 个分段");
-                        }
-                    });
-                } else {
-                    Logu.d("视频分段", "未获取到分段数据");
-                }
+                List<ViewPoint> points = PlayerApi.getViewPoints(requestedAid, requestedCid);
+                runOnUiThread(() -> {
+                    if (destroyed || requestedAid != aid || requestedCid != cid) return;
+                    viewPoints = points;
+                    if (infoOverlay != null) infoOverlay.setChapters(points);
+                    if (viewPointAdapter != null) viewPointAdapter.setData(points);
+                    btn_viewpoint.setVisibility(points != null && !points.isEmpty() ? View.VISIBLE : View.GONE);
+                    btn_viewpoint.setOnClickListener(view -> showViewPointSelectorCard());
+                    updatePlayerInfoOverlay();
+                });
             } catch (Exception e) {
                 Logu.e("视频分段", "加载失败: " + e.getMessage());
                 e.printStackTrace();
@@ -6422,20 +6857,18 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
     // 再往下就是互动视频的天下了
 
     private void loadInteractionVideo() {
+        final long requestedAid = aid, requestedCid = cid;
         CenterThreadPool.run(() -> {
             try {
-                long graphVersion = PlayerApi.getInteractionGraphVersion(aid, cid);
+                long graphVersion = PlayerApi.getInteractionGraphVersion(requestedAid, requestedCid);
+                if (destroyed || aid != requestedAid || cid != requestedCid) return;
                 if (graphVersion > 0) {
                     interactionGraphVersion = graphVersion;
                     Logu.d("互动视频", "检测到互动视频，graph_version: " + interactionGraphVersion + ", cid: " + cid);
                     
                     runOnUiThread(() -> {
-                        questionShown = false;
-                        currentQuestion = null;
-                        if (interactionChoiceLayout != null) {
-                            interactionChoiceLayout.setVisibility(View.GONE);
-                            interactionChoiceLayout.removeAllViews();
-                        }
+                        if (destroyed || aid != requestedAid || cid != requestedCid) return;
+                        if (!interactionTransitionPending) hideInteractionChoices();
                     });
                     
                     long edgeId = 0;
@@ -6450,7 +6883,9 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                         edgeId = currentEdgeId;
                     }
                     
-                    interactionData = InteractionVideoApi.getEdgeInfo(aid, null, interactionGraphVersion, edgeId);
+                    InteractionVideoData loadedData = InteractionVideoApi.getEdgeInfo(requestedAid, null, graphVersion, edgeId);
+                    if (destroyed || aid != requestedAid || cid != requestedCid) return;
+                    interactionData = loadedData;
                     if (interactionData != null) {
                         currentEdgeId = interactionData.edgeId;
                         if (interactionRestoreSnapshot != null
@@ -6472,19 +6907,18 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                     interactionData = null;
                     currentEdgeId = 0;
                     runOnUiThread(() -> {
-                        questionShown = false;
-                        currentQuestion = null;
+                        hideInteractionChoices();
                         updateDebugButtonVisibility();
                     });
                 }
             } catch (Exception e) {
+                if (destroyed || aid != requestedAid || cid != requestedCid) return;
                 Logu.e("互动视频", "加载失败: " + e.getMessage());
                 e.printStackTrace();
                 interactionData = null;
                 currentEdgeId = 0;
                 runOnUiThread(() -> {
-                    questionShown = false;
-                    currentQuestion = null;
+                    hideInteractionChoices();
                     updateDebugButtonVisibility();
                 });
             }
@@ -6492,6 +6926,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
     }
 
     private void updateDebugButtonVisibility() {
+        updatePlayerInfoOverlay();
         if (btn_debug == null) return;
         boolean debugEnabled = SharedPreferencesUtil.getBoolean("player_interaction_debug", false);
         if (debugEnabled && interactionData != null && interactionData.hiddenVars != null && !interactionData.hiddenVars.isEmpty() && !isLiveMode && !isAudioOnlyMode) {
@@ -6501,70 +6936,112 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         }
     }
 
-    private void checkEndInteractionQuestions() {
-        if (interactionData == null || interactionData.edges == null || 
-            interactionData.edges.questions == null || questionShown) {
+    private void updatePlayerInfoOverlay() {
+        if (infoOverlay != null && layout_top != null) infoOverlay.show(
+                !screenLocked && layout_top.getVisibility() == View.VISIBLE,
+                !isLiveMode && !isAudioOnlyMode, interactionData,
+                SharedPreferencesUtil.getBoolean("player_show_viewpoints", true));
+        View rewind = findViewById(R.id.interaction_rewind_btn);
+        if (rewind != null) {
+            rewind.setVisibility(interactionData != null && interactionData.noBacktracking == 0
+                    && !isLiveMode && !isAudioOnlyMode ? View.VISIBLE : View.GONE);
+            updateExpandedMenuBounds();
+        }
+        updateAudioDashboard();
+        updateRightToolbarBounds();
+    }
+
+    private void checkInteractionQuestions(long position, boolean completed) {
+        if (interactionData == null || interactionData.edges == null
+                || interactionData.edges.questions == null || questionShown
+                || interactionTransitionPending || (!completed && (!isPlaying || !isActivityVisible))) {
             return;
         }
 
         for (InteractionVideoData.InteractionQuestion question : interactionData.edges.questions) {
+            if (!completed && (question.type == 0 || question.pauseVideo != 0 || question.duration <= 0
+                    || video_all <= 0 || video_all - position > Math.max(question.duration, question.startTimeR))) continue;
+            List<InteractionVideoData.InteractionChoice> choices = availableInteractionChoices(question);
+            if (choices.isEmpty()) continue;
             if (question.type == 0) {
-                if (question.choices != null && !question.choices.isEmpty()) {
-                    for (InteractionVideoData.InteractionChoice choice : question.choices) {
-                        if (choice.isHidden == 1) continue;
-                        
-                        if (choice.condition != null && !choice.condition.isEmpty()) {
-                            if (!evaluateCondition(choice.condition)) {
-                                continue;
-                            }
-                        }
-                        
-                        handleChoiceSelection(choice);
-                        break;
-                    }
-                }
-                continue;
+                handleChoiceSelection(defaultInteractionChoice(choices));
+            } else {
+                showInteractionQuestion(question, choices, true);
             }
-            showInteractionQuestion(question);
+            return;
         }
     }
 
-    private void showInteractionQuestion(InteractionVideoData.InteractionQuestion question) {
-        if (questionShown || question.choices == null || question.choices.isEmpty()) {
-            return;
+    private List<InteractionVideoData.InteractionChoice> availableInteractionChoices(
+            InteractionVideoData.InteractionQuestion question) {
+        ArrayList<InteractionVideoData.InteractionChoice> choices = new ArrayList<>();
+        if (question.choices != null) for (InteractionVideoData.InteractionChoice choice : question.choices) {
+            if (choice != null && choice.isHidden == 0 && (choice.id > 0 || choice.cid > 0)
+                    && evaluateCondition(choice.condition)) {
+                choices.add(choice);
+            }
         }
+        return choices;
+    }
 
-        runOnUiThread(() -> {
-            questionShown = true;
-            currentQuestion = question;
+    private static InteractionVideoData.InteractionChoice defaultInteractionChoice(
+            List<InteractionVideoData.InteractionChoice> choices) {
+        for (InteractionVideoData.InteractionChoice choice : choices) if (choice.isDefault != 0) return choice;
+        return choices.get(0);
+    }
 
-            if (question.pauseVideo == 1 && isPlaying) {
-                playerPause();
-            }
+    private void showInteractionQuestion(InteractionVideoData.InteractionQuestion question,
+                                         List<InteractionVideoData.InteractionChoice> choices, boolean timed) {
+        if (choices.isEmpty()) return;
+        questionShown = true;
+        currentQuestion = question;
+        if (question.pauseVideo == 1 && isPlaying) playerPause();
+        if (interactionChoiceLayout == null) createInteractionChoiceLayout();
+        interactionChoiceLayout.removeAllViews();
+        for (InteractionVideoData.InteractionChoice choice : choices) {
+            interactionChoiceLayout.addView(createChoiceView(choice));
+        }
+        interactionTimeLeft = timed ? Math.max(0L, question.duration) : 0;
+        if (interactionTimeLeft > 0) {
+            android.widget.FrameLayout track = new android.widget.FrameLayout(this);
+            track.setBackgroundColor(0x66000000);
+            interactionTimerBar = new View(this);
+            interactionTimerBar.setBackgroundColor(Color.WHITE);
+            interactionTimerBar.setPivotX(0);
+            track.addView(interactionTimerBar, new android.widget.FrameLayout.LayoutParams(-1, -1));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(4));
+            int inset = Math.max(dp(16), Math.max(playerSafeLeft, playerSafeRight));
+            params.setMargins(inset, dp(2), inset, dp(4));
+            interactionChoiceLayout.addView(track, params);
+        }
+        interactionChoiceLayout.setVisibility(View.VISIBLE);
+        resumeInteractionCountdown();
+    }
 
-            if (interactionChoiceLayout == null) {
-                createInteractionChoiceLayout();
-            }
+    private void updateInteractionCountdown() {
+        if (destroyed || currentQuestion == null || interactionDeadline == 0 || interactionTimerBar == null) return;
+        interactionTimeLeft = Math.max(0L, interactionDeadline - SystemClock.elapsedRealtime());
+        interactionTimerBar.setScaleX(Math.min(1f, (float) interactionTimeLeft / currentQuestion.duration));
+        if (interactionTimeLeft > 0) {
+            interactionChoiceLayout.postDelayed(interactionTick, Math.min(interactionTimeLeft, 50L));
+        } else {
+            List<InteractionVideoData.InteractionChoice> choices = availableInteractionChoices(currentQuestion);
+            if (!choices.isEmpty()) handleChoiceSelection(defaultInteractionChoice(choices));
+        }
+    }
 
-            interactionChoiceLayout.removeAllViews();
-            
-            for (InteractionVideoData.InteractionChoice choice : question.choices) {
-                if (choice.isHidden == 1) continue;
-                
-                if (choice.condition != null && !choice.condition.isEmpty()) {
-                    if (!evaluateCondition(choice.condition)) {
-                        continue;
-                    }
-                }
+    private void pauseInteractionCountdown() {
+        if (interactionDeadline > 0) {
+            interactionTimeLeft = Math.max(1L, interactionDeadline - SystemClock.elapsedRealtime());
+            interactionDeadline = 0;
+        }
+        if (interactionChoiceLayout != null) interactionChoiceLayout.removeCallbacks(interactionTick);
+    }
 
-                TextView choiceView = createChoiceView(choice);
-                interactionChoiceLayout.addView(choiceView);
-            }
-
-            if (interactionChoiceLayout.getChildCount() > 0) {
-                interactionChoiceLayout.setVisibility(View.VISIBLE);
-            }
-        });
+    private void resumeInteractionCountdown() {
+        if (!isActivityVisible || interactionDeadline != 0 || interactionTimeLeft <= 0 || interactionTimerBar == null) return;
+        interactionDeadline = SystemClock.elapsedRealtime() + interactionTimeLeft;
+        updateInteractionCountdown();
     }
 
     private TextView createChoiceView(InteractionVideoData.InteractionChoice choice) {
@@ -6583,7 +7060,13 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
         params.setMargins(dp((int) (20f * scale)), margin, dp((int) (20f * scale)), margin);
         choiceView.setLayoutParams(params);
         choiceView.setText(choice.option);
-        choiceView.setOnClickListener(v -> handleChoiceSelection(choice));
+        choiceView.setOnClickListener(v -> {
+            if (interactionDeadline > 0 && SystemClock.elapsedRealtime() >= interactionDeadline) {
+                updateInteractionCountdown();
+            } else {
+                handleChoiceSelection(choice);
+            }
+        });
         return choiceView;
     }
 
@@ -6603,7 +7086,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
             RelativeLayout.LayoutParams.WRAP_CONTENT
         );
         params.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
-        params.setMargins(0, 0, 0, 100);
+        params.setMargins(0, 0, 0, Math.max(dp(48), playerSafeBottom + dp(36)));
         
         interactionChoiceLayout.setLayoutParams(params);
         interactionChoiceLayout.setVisibility(View.GONE);
@@ -6611,7 +7094,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
     }
 
     private boolean evaluateCondition(String condition) {
-        if (interactionData == null || interactionData.hiddenVars == null) {
+        if (condition == null || condition.isEmpty() || interactionData == null || interactionData.hiddenVars == null) {
             return true;
         }
         
@@ -6668,57 +7151,107 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
     }
 
     private void handleChoiceSelection(InteractionVideoData.InteractionChoice choice) {
-        hideInteractionChoices();
-
-        if (choice.nativeAction != null && !choice.nativeAction.isEmpty()) {
-            executeNativeAction(choice.nativeAction);
-        }
-        saveInteractionProgress(true);
-
-        CenterThreadPool.run(() -> {
-            try {
-                long targetEdgeId = choice.id;
-                InteractionVideoData newData = InteractionVideoApi.getEdgeInfo(aid, null, interactionGraphVersion, targetEdgeId);
-                
-                if (newData == null) {
-                    runOnUiThread(() -> MsgUtil.showMsg("获取互动视频数据失败"));
-                    return;
-                }
-
-                interactionData = newData;
-                currentEdgeId = newData.edgeId;
-                InteractionProgressStore.apply(interactionRestoreSnapshot, newData);
-                saveInteractionProgress(true);
-                
-                long targetCid = choice.cid;
-                if (targetCid > 0 && targetCid != cid) {
-                    jumpToInteractionPage(targetCid, newData);
-                } else {
-                    resumePlaybackIfPaused();
-                }
-            } catch (Exception e) {
-                Logu.e("互动视频", "处理选择失败: " + e.getMessage());
-                runOnUiThread(() -> MsgUtil.showMsg("处理选择失败: " + e.getMessage()));
-            }
+        if (interactionData == null || interactionTransitionPending) return;
+        InteractionCheckpoint previous = new InteractionCheckpoint(interactionData.title,
+                InteractionProgressStore.capture(interactionGraphVersion, currentEdgeId, cid, 0, interactionData.hiddenVars));
+        switchInteractionEdge(choice.id, choice.cid, 0, null, null, choice, () -> {
+            if (interactionTrail.size() == 50) interactionTrail.remove(0);
+            interactionTrail.add(previous);
         });
     }
 
     private void hideInteractionChoices() {
-        runOnUiThread(() -> {
-            if (interactionChoiceLayout != null) {
-                interactionChoiceLayout.setVisibility(View.GONE);
+        pauseInteractionCountdown();
+        interactionTimerBar = null;
+        interactionTimeLeft = 0;
+        if (interactionChoiceLayout != null) interactionChoiceLayout.setVisibility(View.GONE);
+        questionShown = false;
+        currentQuestion = null;
+    }
+
+    private void showInteractionRewind() {
+        InteractionVideoData current = interactionData;
+        if (current == null || current.noBacktracking != 0 || screenLocked || interactionTransitionPending) return;
+        ArrayList<InteractionCheckpoint> nodes = new ArrayList<>();
+        if (current.storyList != null) {
+            for (InteractionVideoData.InteractionStoryNode node : current.storyList) {
+                if (node.isCurrent != 0 || node.edgeId == currentEdgeId) break;
+                if (node.cid <= 0) continue;
+                boolean recorded = false;
+                for (InteractionCheckpoint checkpoint : interactionTrail) {
+                    if (checkpoint.progress.edgeId == node.edgeId && checkpoint.progress.cid == node.cid) {
+                        recorded = true;
+                        break;
+                    }
+                }
+                if (!recorded) nodes.add(new InteractionCheckpoint(node.title,
+                        InteractionProgressStore.capture(interactionGraphVersion, node.edgeId, node.cid, node.startPos, null)));
             }
-            questionShown = false;
-            currentQuestion = null;
+        }
+        nodes.addAll(interactionTrail);
+        if (nodes.isEmpty()) {
+            MsgUtil.showMsg("暂无可回溯的剧情节点");
+            return;
+        }
+        pauseInteractionCountdown();
+        layout_control.removeCallbacks(hidecon);
+        playbackOptionsMenu = new com.RobinNotBad.BiliClient.player.PlayerOptionsMenu(this, btn_menu, true);
+        playbackOptionsMenu.setOnDismissListener(() -> {
+            layout_control.post(this::resumeInteractionCountdown);
+            autohideReset();
         });
+        for (int index = nodes.size() - 1; index >= 0; index--) {
+            InteractionCheckpoint node = nodes.get(index);
+            String title = node.title == null || node.title.isEmpty() ? "剧情节点" : node.title;
+            playbackOptionsMenu.getMenu().add(0, index + 1, nodes.size() - 1 - index, title);
+        }
+        playbackOptionsMenu.setOnMenuItemClickListener(item -> {
+            if (interactionData != current || screenLocked || interactionTransitionPending) return true;
+            InteractionCheckpoint node = nodes.get(item.getItemId() - 1);
+            switchInteractionEdge(node.progress.edgeId, node.progress.cid, node.progress.positionMs,
+                    null, node.progress, null, () -> {
+                        int index = interactionTrail.indexOf(node);
+                        if (index < 0) interactionTrail.clear();
+                        else interactionTrail.subList(index, interactionTrail.size()).clear();
+                    });
+            return true;
+        });
+        playbackOptionsMenu.show();
     }
 
     private void jumpToInteractionPage(long targetCid, InteractionVideoData newData) {
+        InteractionProgressStore.Snapshot snapshot = interactionRestoreSnapshot;
+        long position = snapshot != null && snapshot.cid == targetCid ? snapshot.positionMs : 0;
+        runOnUiThread(() -> switchInteractionEdge(newData.edgeId, targetCid, position, newData, snapshot, null, null));
+    }
+
+    private void switchInteractionEdge(long edge, long requestedCid, long position,
+                                       InteractionVideoData knownData, InteractionProgressStore.Snapshot restore,
+                                       InteractionVideoData.InteractionChoice choice, Runnable onSuccess) {
+        if (destroyed || interactionTransitionPending || playbackSwitchInFlight) return;
+        long sourceAid = aid, sourceCid = cid, graph = interactionGraphVersion;
+        InteractionVideoData sourceData = interactionData;
+        InteractionVideoData.InteractionQuestion previousQuestion = currentQuestion;
+        interactionTransitionPending = true;
+        hideInteractionChoices();
         CenterThreadPool.run(() -> {
             try {
+                InteractionVideoData newData = knownData != null ? knownData
+                        : InteractionVideoApi.getEdgeInfo(sourceAid, null, graph, edge);
+                long targetCid = requestedCid;
+                if (targetCid <= 0 && newData.storyList != null) {
+                    for (InteractionVideoData.InteractionStoryNode node : newData.storyList) {
+                        if (node.isCurrent != 0 && node.cid > 0) {
+                            targetCid = node.cid;
+                            break;
+                        }
+                    }
+                }
+                if (targetCid <= 0) throw new IOException("剧情节点缺少视频");
+                final long nextCid = targetCid;
                 PlayerData playerData = new PlayerData();
-                playerData.aid = aid;
-                playerData.cid = targetCid;
+                playerData.aid = sourceAid;
+                playerData.cid = nextCid;
                 playerData.title = newData.title;
                 playerData.mid = mid;
                 playerData.qn = getTargetQuality();
@@ -6726,18 +7259,24 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                 if (pagenames != null && cids != null) {
                     playerData.pagenames = pagenames;
                     playerData.cids = cids;
-                    int newPageIndex = cids.indexOf(targetCid);
+                    int newPageIndex = cids.indexOf(nextCid);
                     if (newPageIndex >= 0) {
                         playerData.currentPageIndex = newPageIndex;
-                        currentPageIndex = newPageIndex;
                     }
                 }
                 
                 PlayerApi.getVideoForPlayback(playerData);
                 
                 runOnUiThread(() -> {
-                    if (destroyed)
-                        return;
+                    if (destroyed || aid != sourceAid || cid != sourceCid || graph != interactionGraphVersion
+                            || interactionData != sourceData) return;
+                    interactionTransitionPending = false;
+                    InteractionProgressStore.Snapshot state = restore;
+                    if (choice != null) {
+                        executeNativeAction(choice.nativeAction);
+                        state = InteractionProgressStore.capture(graph, edge, nextCid, position, sourceData.hiddenVars);
+                    }
+                    if (onSuccess != null) onSuccess.run();
                     
                     releasePlaybackPlayers();
                     if (mDanmakuView != null) {
@@ -6745,7 +7284,8 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                         mDanmakuView = null;
                     }
                     
-                    cid = targetCid;
+                    cid = nextCid;
+                    if (cids != null && cids.contains(nextCid)) currentPageIndex = playerData.currentPageIndex;
                     setPlaybackUrls(playerData.videoUrl, playerData.videoBackupUrls);
                     setDashAudioUrls(playerData.audioUrl, playerData.audioBackupUrls);
                     danmaku_url = playerData.danmakuUrl;
@@ -6767,7 +7307,8 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                     isPlaying = false;
                     resumeAfterPrepare = true;
                     finishWatching = false;
-                    progress_history = 0;
+                    progress_history = position;
+                    playbackCompleted = false;
                     subtitles = null;
                     subtitleLinks = null;
                     subtitle_selected = -1;
@@ -6778,19 +7319,10 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                     }
                     
                     interactionData = newData;
-                    if (interactionRestoreSnapshot != null
-                            && interactionRestoreSnapshot.cid == targetCid
-                            && interactionRestoreSnapshot.graphVersion == interactionGraphVersion) {
-                        progress_history = interactionRestoreSnapshot.positionMs;
-                    }
-                    InteractionProgressStore.apply(interactionRestoreSnapshot, interactionData);
+                    InteractionProgressStore.apply(state, interactionData);
+                    if (infoOverlay != null) infoOverlay.setChapters(null);
+                    updatePlayerInfoOverlay();
                     saveInteractionProgress(true);
-                    currentQuestion = null;
-                    questionShown = false;
-                    if (interactionChoiceLayout != null) {
-                        interactionChoiceLayout.setVisibility(View.GONE);
-                        interactionChoiceLayout.removeAllViews();
-                    }
                     
                     ijkPlayer = createMediaPlayer();
                     mDanmakuView = findViewById(R.id.sv_danmaku);
@@ -6798,7 +7330,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                     setDisplay();
                     
                     layout_control.postDelayed(() -> CenterThreadPool.run(() -> {
-                        if (destroyed)
+                        if (destroyed || aid != sourceAid || cid != nextCid || interactionData != newData)
                             return;
                         
                         runOnUiThread(() -> {
@@ -6822,22 +7354,22 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                             loadHighEnergyData();
                         }
                         
-                        if (!destroyed && isOnlineVideo && aid > 0 && cid > 0 && SharedPreferencesUtil.getBoolean("player_show_viewpoints", false)) {
+                        if (!destroyed && isOnlineVideo && aid > 0 && cid > 0 && SharedPreferencesUtil.getBoolean("player_show_viewpoints", true)) {
                             loadViewPoints();
                         }
                     }), 60);
                 });
             } catch (Exception e) {
                 Logu.e("互动视频", "跳转失败: " + e.getMessage());
-                runOnUiThread(() -> MsgUtil.showMsg("跳转失败: " + e.getMessage()));
-            }
-        });
-    }
-
-    private void resumePlaybackIfPaused() {
-        runOnUiThread(() -> {
-            if (currentQuestion != null && currentQuestion.pauseVideo == 1 && !isPlaying) {
-                playerResume();
+                runOnUiThread(() -> {
+                    if (destroyed || aid != sourceAid || cid != sourceCid || graph != interactionGraphVersion
+                            || interactionData != sourceData) return;
+                    interactionTransitionPending = false;
+                    if (previousQuestion != null) {
+                        showInteractionQuestion(previousQuestion, availableInteractionChoices(previousQuestion), false);
+                    }
+                    MsgUtil.showMsg("互动节点加载失败，请重试");
+                });
             }
         });
     }
@@ -6907,6 +7439,7 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
                 Logu.e("互动视频", "执行动作失败: " + action);
             }
         }
+        runOnUiThread(this::updatePlayerInfoOverlay);
     }
 
     private long evaluateValueExpression(String expr) {
@@ -6960,6 +7493,9 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
 
     @Override
     public void finish() {
+        if (isFinishing()) return;
+        detailListeningPending = false;
+        clearDetailListening();
         if (isPlaying)
             playerPause();
         saveInteractionProgress(true);
@@ -6969,6 +7505,8 @@ public class PlayerActivity extends Activity implements IMediaPlayer.OnPreparedL
             result.putExtra("progress", (int) ijkPlayer.getCurrentPosition());
             result.putExtra("aid", aid);
             result.putExtra("cid", cid);
+            result.putExtra(EXTRA_PLAYBACK_REPLACED, playbackReplaced);
+            result.putExtra(BiliTerminal.RETURNING_HOME, getIntent().getBooleanExtra(BiliTerminal.RETURNING_HOME, false));
             result.putExtra("online_video", isOnlineVideo && !isLiveMode && !bangumiPlayback);
             Logu.d("进度回传", String.valueOf(ijkPlayer.getCurrentPosition()));
             setResult(RESULT_OK, result);

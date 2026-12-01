@@ -8,6 +8,7 @@ import android.graphics.*;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import com.RobinNotBad.BiliClient.R;
+import com.RobinNotBad.BiliClient.model.InteractionVideoData;
 import com.RobinNotBad.BiliClient.player.*;
 import com.RobinNotBad.BiliClient.util.*;
 import org.junit.*;
@@ -16,6 +17,8 @@ import java.io.*;
 import java.lang.reflect.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import okhttp3.*;
 import tv.danmaku.ijk.media.player.IMediaPlayer;
 import static org.junit.Assert.*;
 
@@ -26,7 +29,8 @@ public class PlaybackExperienceInstrumentedTest {
     private PlayerActivity player;private File media;
     @Before public void before()throws Exception{
         for(String key:new String[]{"player_from_last","player_loop","player_autolandscape","player_subtitle_autoshow","player_audio_only",
-                SharedPreferencesUtil.PLAYER_SHOW_COLLECTION_PLAYBACK,PlaybackVolume.ENABLED,PlaybackVolume.SEEK_BUTTONS,PageMotion.DISABLED})pref(key,false);
+                SharedPreferencesUtil.PLAYER_SHOW_COLLECTION_PLAYBACK,PlaybackVolume.ENABLED,PlaybackVolume.SEEK_BUTTONS,PageMotion.DISABLED,
+                "player_ui_round"})pref(key,false);
         pref(PlaybackSegments.MODE,1);pref(PlaybackVolume.GAIN,100);pref(PlaybackVolume.SEEK_SECONDS,10);pref(SharedPreferencesUtil.PLAYER_VOLUME_STEP,5);
         media=new File(inst.getTargetContext().getCacheDir(),"experience-fixture.mp4");
         try(InputStream in=inst.getContext().getAssets().open("player-gesture.mp4");OutputStream out=new FileOutputStream(media)){
@@ -52,6 +56,131 @@ public class PlaybackExperienceInstrumentedTest {
             else SharedPreferencesUtil.putInt(e.getKey(),(Integer)e.getValue());
         }
         if(media!=null)media.delete();
+    }
+    @Test public void inlineToolsStayAlignedWithTheMoreButtonWhenTheRailChanges() throws Exception {
+        View more = player.findViewById(R.id.menu_btn);
+        View menu = player.findViewById(R.id.right_second);
+        main(() -> call("showcon"));
+        await(() -> player.findViewById(R.id.right_control).getHeight() >= 150);
+        tap(more);
+        await(() -> menu.isShown() && menu.getWidth() > 0 && menu.getHeight() > 0);
+        inst.waitForIdleSync();
+        main(() -> assertSameVerticalCenter(more, menu));
+        main(() -> player.findViewById(R.id.rotate_btn).setVisibility(View.GONE));
+        inst.waitForIdleSync();
+        main(() -> assertSameVerticalCenter(more, menu));
+        tap(more);
+        assertEquals(View.GONE, menu.getVisibility());
+    }
+
+    private void assertSameVerticalCenter(View button, View menu) {
+        int[] buttonLocation = new int[2];
+        int[] menuLocation = new int[2];
+        button.getLocationOnScreen(buttonLocation);
+        menu.getLocationOnScreen(menuLocation);
+        float buttonCenter = buttonLocation[1] + button.getHeight() / 2f;
+        float menuCenter = menuLocation[1] + menu.getHeight() / 2f;
+        assertEquals("Expanded tools must stay level with the More button", buttonCenter, menuCenter, 1f);
+    }
+
+    @Test public void timedBranchCountsDownAndRewindRestoresThePreviousNode() throws Exception {
+        Field field = NetWorkUtil.class.getDeclaredField("INSTANCE");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked") AtomicReference<OkHttpClient> clients =
+                (AtomicReference<OkHttpClient>) field.get(null);
+        OkHttpClient original = clients.get();
+        AtomicInteger nodeLoads = new AtomicInteger();
+        clients.set(new OkHttpClient.Builder().addInterceptor(chain -> {
+            String path = chain.request().url().encodedPath();
+            String body = "{\"code\":-404}";
+            if (path.endsWith("edgeinfo_v2")) {
+                String edge = chain.request().url().queryParameter("edge_id");
+                nodeLoads.incrementAndGet();
+                body = "{\"code\":0,\"data\":{\"edge_id\":" + edge + ",\"title\":\"节点 " + edge
+                        + "\",\"hidden_vars\":[{\"id_v2\":\"$score\",\"value\":0}]}}";
+            } else if (path.endsWith("playurl") && "0".equals(chain.request().url().queryParameter("fnval"))) {
+                body = "{\"code\":0,\"data\":{\"quality\":16,\"durl\":[{\"url\":"
+                        + org.json.JSONObject.quote(media.getAbsolutePath()) + "}]}}";
+            }
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200)
+                    .message("fixture").body(ResponseBody.create(MediaType.parse("application/json"), body)).build();
+        }).build());
+        try {
+            InteractionVideoData first = new InteractionVideoData();
+            first.edgeId = 17;
+            first.title = "起始节点";
+            InteractionVideoData.InteractionHiddenVar score = new InteractionVideoData.InteractionHiddenVar();
+            score.idV2 = "$score";
+            score.value = 3;
+            first.hiddenVars = Collections.singletonList(score);
+            InteractionVideoData.InteractionQuestion question = new InteractionVideoData.InteractionQuestion();
+            question.type = 1;
+            question.duration = 1200;
+            question.pauseVideo = 1;
+            InteractionVideoData.InteractionChoice nonDefault = new InteractionVideoData.InteractionChoice();
+            nonDefault.id = 18;
+            nonDefault.cid = 118;
+            nonDefault.option = "其他分支";
+            InteractionVideoData.InteractionChoice defaultBranch = new InteractionVideoData.InteractionChoice();
+            defaultBranch.id = 19;
+            defaultBranch.cid = 119;
+            defaultBranch.isDefault = 1;
+            defaultBranch.option = "默认分支";
+            defaultBranch.nativeAction = "$score=9";
+            question.choices = Arrays.asList(nonDefault, defaultBranch);
+            first.edges = new InteractionVideoData.InteractionEdge();
+            first.edges.questions = Collections.singletonList(question);
+            main(() -> {
+                set("aid", 7000031L);
+                set("cid", 117L);
+                set("interactionGraphVersion", 25L);
+                set("currentEdgeId", 17L);
+                set("interactionData", first);
+                call("checkInteractionQuestions", new Class[]{long.class, boolean.class}, new Object[]{1L, true});
+                assertNotNull(get("interactionTimerBar"));
+            });
+            await(() -> get("interactionTimerBar") != null && ((View) get("interactionTimerBar")).getScaleX() < .9f);
+            assertEquals(0, nodeLoads.get());
+            await(() -> (Long) get("currentEdgeId") == 19L);
+            assertEquals(1, nodeLoads.get());
+            assertEquals(119L, get("cid"));
+            assertEquals(9L, ((InteractionVideoData) get("interactionData")).hiddenVars.get(0).value);
+            main(() -> call("showcon"));
+            pref("player_ui_round", true);
+            main(() -> {
+                set("screen_round", true);
+                call("updateRightToolbarBounds");
+                call("showInteractionRewind");
+            });
+            PlayerOptionsMenu menu = (PlayerOptionsMenu) get("playbackOptionsMenu");
+            assertTrue(menu.isShowing());
+            assertEquals("起始节点", menu.getMenu().getItem(0).getTitle());
+            main(() -> {
+                View decor = menu.getDialog().getWindow().getDecorView();
+                long time = SystemClock.uptimeMillis();
+                float x = 1;
+                float y = decor.getHeight() / 2f;
+                MotionEvent down = MotionEvent.obtain(time, time, MotionEvent.ACTION_DOWN, x, y, 0);
+                MotionEvent up = MotionEvent.obtain(time, time + 50, MotionEvent.ACTION_UP, x, y, 0);
+                try { decor.dispatchTouchEvent(down); decor.dispatchTouchEvent(up); }
+                finally { down.recycle(); up.recycle(); }
+            });
+            await(() -> !menu.isShowing());
+            assertEquals("Blank tap must dismiss without rewinding", 19L, get("currentEdgeId"));
+
+            main(() -> call("showInteractionRewind"));
+            PlayerOptionsMenu reopenedMenu = (PlayerOptionsMenu) get("playbackOptionsMenu");
+            assertTrue(reopenedMenu.isShowing());
+            assertEquals("起始节点", reopenedMenu.getMenu().getItem(0).getTitle());
+            main(() -> reopenedMenu.getMenu().performIdentifierAction(1, 0));
+            await(() -> (Long) get("currentEdgeId") == 17L);
+            assertEquals(2, nodeLoads.get());
+            assertEquals(117L, get("cid"));
+            assertEquals(3L, ((InteractionVideoData) get("interactionData")).hiddenVars.get(0).value);
+            assertNull(get("interactionTimerBar"));
+        } finally {
+            clients.set(original);
+        }
     }
     @Test public void manualSkipButtonSeeksRealDecoderToTheOfficialEnd()throws Exception{
         AtomicInteger textChanges=new AtomicInteger();
@@ -131,6 +260,108 @@ public class PlaybackExperienceInstrumentedTest {
             assertEquals("快进10秒",menu.getMenu().findItem(107).getTitle());menu.dismiss();
         });
     }
+    @Test public void audioModeKeepsRightToolbarHiddenAfterBoundsUpdates()throws Exception{
+        audioMode();
+        main(()->call("updateRightToolbarBounds"));inst.waitForIdleSync();
+        assertEquals(View.GONE,player.findViewById(R.id.right_control).getVisibility());
+        main(()->{((Runnable)get("hidecon")).run();call("updateRightToolbarBounds");});inst.waitForIdleSync();
+        main(()->call("showcon"));inst.waitForIdleSync();
+        assertEquals(View.GONE,player.findViewById(R.id.right_control).getVisibility());
+        main(()->player.findViewById(R.id.audio_more).performClick());inst.waitForIdleSync();
+        assertEquals(View.GONE,player.findViewById(R.id.right_control).getVisibility());
+    }
+    @Test public void audioDashboardSurvivesHiddenControlsAndUsesRealPlaybackAndSeek()throws Exception{
+        pref(PlaybackVolume.SEEK_SECONDS,7);
+        audioMode();main(()->((Runnable)get("hidecon")).run());
+        await(()->player.findViewById(R.id.audio_play).getWidth()>0);
+        assertEquals(View.GONE,player.findViewById(R.id.bottom_buttons).getVisibility());
+        tap(player.findViewById(R.id.audio_play));assertTrue((Boolean)get("isPlaying"));
+        tap(player.findViewById(R.id.audio_play));assertFalse((Boolean)get("isPlaying"));
+        main(()->call("seekToPosition",new Class[]{long.class},new Object[]{0L}));
+        await(()->!Boolean.TRUE.equals(get("videoSeekPending")));
+        main(()->player.findViewById(R.id.audio_forward).performClick());
+        assertEquals(7000,get("video_now"));
+        await(()->!Boolean.TRUE.equals(get("videoSeekPending")));
+        assertTrue(((android.widget.TextView)player.findViewById(R.id.audio_time)).getText().toString().startsWith("00:07"));
+        main(()->player.findViewById(R.id.audio_rewind).performClick());assertEquals(0,get("video_now"));
+        main(()->{
+            View controls=player.findViewById(R.id.control_layout);Bitmap image=Bitmap.createBitmap(controls.getWidth(),controls.getHeight(),Bitmap.Config.ARGB_8888);
+            controls.draw(new Canvas(image));try(FileOutputStream out=new FileOutputStream(new File(player.getFilesDir(),"audio-dashboard.png"))){image.compress(Bitmap.CompressFormat.PNG,100,out);}
+            catch(IOException e){throw new AssertionError(e);}finally{image.recycle();}
+        });
+    }
+    @Test public void audioMenusChangeSpeedAndTimerPausesWithoutLeavingThePlayer()throws Exception{
+        audioMode();
+        main(()->{call("showAudioOptions");PlayerOptionsMenu menu=(PlayerOptionsMenu)get("playbackOptionsMenu");
+            assertFalse(menu.getMenu().findItem(2).isEnabled());menu.getMenu().performIdentifierAction(1,0);
+            menu=(PlayerOptionsMenu)get("playbackOptionsMenu");menu.getMenu().performIdentifierAction(2,0);
+            assertEquals(.75f,(Float)get("currentPlaybackSpeed"),.001f);
+            call("showAudioOptions");menu=(PlayerOptionsMenu)get("playbackOptionsMenu");menu.getMenu().performIdentifierAction(8,0);
+            menu=(PlayerOptionsMenu)get("playbackOptionsMenu");assertNotNull(menu.getMenu().findItem(102));menu.dismiss();
+            call("playerResume");call("setAudioSleepDelay",new Class[]{long.class},new Object[]{200L});
+        });
+        await(()->!Boolean.TRUE.equals(get("isPlaying")));assertEquals(0L,get("audioSleepDeadline"));
+        main(()->{call("setAudioSleepDelay",new Class[]{long.class},new Object[]{15000L});
+            Bundle state=new Bundle();call("onSaveInstanceState",new Class[]{Bundle.class},new Object[]{state});
+            assertEquals(get("audioSleepDeadline"),state.getLong("audio_sleep_deadline"));
+            call("playerResume");set("playbackSwitchInFlight",true);call("setAudioSleepDelay",new Class[]{long.class},new Object[]{100L});});
+        await(()->Long.valueOf(0).equals(get("audioSleepDeadline")));
+        assertFalse((Boolean)get("isPlaying"));assertEquals(Boolean.FALSE,get("pendingMediaPlaybackRequest"));
+        assertEquals(Boolean.FALSE,get("resumeAfterPrepare"));main(()->set("playbackSwitchInFlight",false));
+    }
+    @Test public void audioBlankTapTogglesTopBarAndKeepsSpeedOutOfTheHeader()throws Exception{
+        audioMode();main(()->call("showcon"));
+        assertEquals(View.VISIBLE,player.findViewById(R.id.top).getVisibility());
+        assertEquals(View.GONE,player.findViewById(R.id.text_speed).getVisibility());
+        android.widget.ScrollView panel=player.findViewById(R.id.audio_panel);
+        main(()->{
+            long t=SystemClock.uptimeMillis();float x=Math.max(1,panel.getWidth()-3),y=Math.max(1,panel.getHeight()-3);
+            MotionEvent down=MotionEvent.obtain(t,t,MotionEvent.ACTION_DOWN,x,y,0);
+            MotionEvent up=MotionEvent.obtain(t,t+40,MotionEvent.ACTION_UP,x,y,0);
+            panel.dispatchTouchEvent(down);panel.dispatchTouchEvent(up);down.recycle();up.recycle();
+        });inst.waitForIdleSync();
+        assertEquals(View.GONE,player.findViewById(R.id.top).getVisibility());
+        main(()->{
+            long t=SystemClock.uptimeMillis();float x=Math.max(1,panel.getWidth()-3),y=Math.max(1,panel.getHeight()-3);
+            MotionEvent down=MotionEvent.obtain(t,t,MotionEvent.ACTION_DOWN,x,y,0);
+            MotionEvent up=MotionEvent.obtain(t,t+40,MotionEvent.ACTION_UP,x,y,0);
+            panel.dispatchTouchEvent(down);panel.dispatchTouchEvent(up);down.recycle();up.recycle();
+        });inst.waitForIdleSync();
+        assertEquals(View.VISIBLE,player.findViewById(R.id.top).getVisibility());
+    }
+    @Test public void lockedAudioPanelCannotPlaySeekOrOpenMenus()throws Exception{
+        audioMode();
+        main(()->{call("setScreenLocked",new Class[]{boolean.class},new Object[]{true});call("updateAudioDashboard");
+            player.findViewById(R.id.audio_play).performClick();player.findViewById(R.id.audio_forward).performClick();
+            player.findViewById(R.id.audio_more).performClick();});
+        assertFalse((Boolean)get("isPlaying"));assertEquals(0,get("video_now"));
+        assertFalse(player.findViewById(R.id.audio_progress).isEnabled());
+        assertTrue(get("playbackOptionsMenu")==null||!((PlayerOptionsMenu)get("playbackOptionsMenu")).isShowing());
+        main(()->call("setScreenLocked",new Class[]{boolean.class},new Object[]{false}));
+        assertTrue(player.findViewById(R.id.audio_play).isEnabled());
+    }
+    private void audioMode()throws Exception{
+        main(()->{set("bangumiPlayback",false);set("isAudioOnlyMode",true);call("updateAudioOnlyUI");call("showcon");});
+        await(()->player.findViewById(R.id.audio_play).getHeight()>0);
+    }
+    @Test public void roundAudioPanelKeepsActionsInsideScrollableSafeArea()throws Exception{
+        pref("player_ui_round",true);
+        main(()->set("screen_round",true));audioMode();main(()->((Runnable)get("hidecon")).run());
+        main(()->{android.widget.ScrollView scroll=player.findViewById(R.id.audio_panel);scroll.scrollTo(0,scroll.getChildAt(0).getHeight());});
+        inst.waitForIdleSync();SystemClock.sleep(100);
+        View more=player.findViewById(R.id.audio_more);Rect rect=new Rect();assertTrue(more.getGlobalVisibleRect(rect));
+        assertEquals(more.getHeight(),rect.height());
+        tap(more);PlayerOptionsMenu menu=(PlayerOptionsMenu)get("playbackOptionsMenu");assertTrue(menu.isShowing());
+        main(menu::dismiss);
+        main(()->{
+            View controls=player.findViewById(R.id.control_layout);Bitmap image=Bitmap.createBitmap(controls.getWidth(),controls.getHeight(),Bitmap.Config.ARGB_8888);
+            controls.draw(new Canvas(image));try(FileOutputStream out=new FileOutputStream(new File(player.getFilesDir(),"audio-dashboard-round.png"))){image.compress(Bitmap.CompressFormat.PNG,100,out);}
+            catch(IOException e){throw new AssertionError(e);}finally{image.recycle();}
+        });
+    }
+    private void tap(View view){main(()->{int[] xy=new int[2];view.getLocationInWindow(xy);long t=SystemClock.uptimeMillis();
+        for(int action:new int[]{MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP}){MotionEvent e=MotionEvent.obtain(t,t+(action==MotionEvent.ACTION_UP?50:0),action,xy[0]+view.getWidth()/2f,xy[1]+view.getHeight()/2f,0);player.dispatchTouchEvent(e);e.recycle();}
+    });inst.waitForIdleSync();}
     private static Object primitive(Class<?> c){if(c==boolean.class)return false;if(c==int.class)return 0;if(c==long.class)return 0L;if(c==float.class)return 0f;return null;}
     private void wrap(AtomicInteger seeks,float[] gain){main(()->{IMediaPlayer original=(IMediaPlayer)get("ijkPlayer");
         set("ijkPlayer",Proxy.newProxyInstance(IMediaPlayer.class.getClassLoader(),new Class[]{IMediaPlayer.class},(p,m,a)->{

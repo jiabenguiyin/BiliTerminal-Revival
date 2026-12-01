@@ -32,11 +32,19 @@ public class UnfollowConfirmationInstrumentedTest {
         SharedPreferencesUtil.getSharedPreferences().edit().putLong("mid",42).putFloat("dpi",1).putInt("density",-1).putBoolean("player_ui_round",false).putBoolean("follow_group_mode",false).commit();
         Field field=NetWorkUtil.class.getDeclaredField("INSTANCE");field.setAccessible(true);clients=(AtomicReference<OkHttpClient>)field.get(null);original=clients.get();
         clients.set(new OkHttpClient.Builder().addInterceptor(chain->{
-            if(chain.request().url().encodedPath().endsWith("/relation/modify")) {
+            String path = chain.request().url().encodedPath();
+            String data = "{\"list\":[],\"total\":0}";
+            if (path.endsWith("/relation/tags")) {
+                data = "[{\"tagid\":7,\"name\":\"音乐\",\"count\":1},{\"tagid\":8,\"name\":\"空分组\",\"count\":0}]";
+            } else if (path.endsWith("/relation/tag")) {
+                assertEquals("7", chain.request().url().queryParameter("tagid"));
+                assertEquals("1", chain.request().url().queryParameter("pn"));
+                data = "[{\"mid\":777,\"uname\":\"音乐UP主\",\"face\":\"\"}]";
+            } else if(path.endsWith("/relation/modify")) {
                 posts.incrementAndGet();Buffer b=new Buffer();chain.request().body().writeTo(b);HttpUrl form=HttpUrl.parse("https://fixture.invalid/?"+b.readUtf8());assertEquals("777",form.queryParameter("fid"));assertEquals("2",form.queryParameter("act"));
             }
             return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("fixture")
-                    .body(ResponseBody.create(MediaType.parse("application/json"),"{\"code\":0,\"data\":{\"list\":[],\"total\":0}}" )).build();
+                    .body(ResponseBody.create(MediaType.parse("application/json"),"{\"code\":0,\"data\":" + data + "}" )).build();
         }).build());
     }
     @After public void cleanup(){finish();clients.set(original);SharedPreferences.Editor e=SharedPreferencesUtil.getSharedPreferences().edit();
@@ -65,6 +73,39 @@ public class UnfollowConfirmationInstrumentedTest {
                 dialog.getButton(-2).performClick();
             });finish();
         }assertEquals(0,posts.get());
+    }
+
+    @Test public void ownFollowingListSwitchesToSavedGroupsAndExpandsTheirUsers() throws Exception {
+        launch();
+        RecyclerView list = host.findViewById(R.id.recyclerView);
+        View toggle = host.findViewById(R.id.follow_group_toggle);
+        ui.runOnMainSync(() -> {
+            assertEquals(View.VISIBLE, toggle.getVisibility());
+            assertTrue(toggle.performClick());
+        });
+        await(() -> list.getAdapter().getItemCount() == 2
+                && list.findViewHolderForAdapterPosition(0) != null);
+        ui.runOnMainSync(() -> {
+            View group = list.findViewHolderForAdapterPosition(0).itemView;
+            assertEquals("音乐", ((TextView) group.findViewById(R.id.groupName)).getText().toString());
+            assertTrue(group.performClick());
+        });
+        await(() -> list.getAdapter().getItemCount() == 3
+                && list.findViewHolderForAdapterPosition(1) != null
+                && list.findViewHolderForAdapterPosition(1).itemView.findViewById(R.id.userName) != null);
+        ui.runOnMainSync(() -> {
+            TextView user = list.findViewHolderForAdapterPosition(1).itemView.findViewById(R.id.userName);
+            assertEquals("音乐UP主", user.getText().toString());
+        });
+        assertTrue(SharedPreferencesUtil.getBoolean(SharedPreferencesUtil.FOLLOW_GROUP_MODE, false));
+        finish();
+        launch();
+        RecyclerView savedList = host.findViewById(R.id.recyclerView);
+        await(() -> savedList.getAdapter().getItemCount() == 2);
+        ui.runOnMainSync(() -> assertTrue(host.findViewById(R.id.follow_group_toggle).performClick()));
+        await(() -> savedList.getAdapter().getItemCount() == 0);
+        assertFalse(SharedPreferencesUtil.getBoolean(SharedPreferencesUtil.FOLLOW_GROUP_MODE, true));
+        assertEquals(0, posts.get());
     }
     void launch()throws Exception {host=(FollowUsersActivity)ui.startActivitySync(new Intent(ui.getTargetContext(),FollowUsersActivity.class).putExtra("mid",42L).putExtra("mode",0).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));await(()->((RecyclerView)host.findViewById(R.id.recyclerView)).getAdapter()!=null);}
     void open(){ui.runOnMainSync(()->{try{UserInfo u=new UserInfo();u.mid=777;u.name="关注用户";u.relationAttribute=2;Method m=FollowUsersActivity.class.getDeclaredMethod("confirmCancelFollow",UserInfo.class,Runnable.class);m.setAccessible(true);assertEquals(true,m.invoke(host,u,(Runnable)success::incrementAndGet));Field f=FollowUsersActivity.class.getDeclaredField("cancelFollowDialog");f.setAccessible(true);dialog=(AlertDialog)f.get(host);assertNotNull(dialog);}catch(Exception e){throw new AssertionError(e);}});}

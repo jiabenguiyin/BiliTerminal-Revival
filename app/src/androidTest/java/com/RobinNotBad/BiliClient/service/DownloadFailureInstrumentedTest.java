@@ -50,11 +50,29 @@ public class DownloadFailureInstrumentedTest {
         clients.set(new OkHttpClient.Builder().addInterceptor(chain->{
             String path=chain.request().url().encodedPath();String json="{\"code\":0,\"data\":{}}";
             if(path.contains("playurl")){
+                if ("dash".equals(mode) && "144".equals(chain.request().url().queryParameter("fnval"))) {
+                    assertEquals("120", chain.request().url().queryParameter("qn"));
+                    assertEquals("1", chain.request().url().queryParameter("fourk"));
+                    json = "{\"code\":0,\"data\":{\"dash\":{\"video\":["
+                            + "{\"id\":120,\"codecid\":12,\"baseUrl\":\"https://qa.invalid/4k.m4s\",\"codecs\":\"hvc1\"},"
+                            + "{\"id\":80,\"codecid\":7,\"baseUrl\":\"https://qa.invalid/1080.m4s\",\"codecs\":\"avc1\"}],"
+                            + "\"audio\":[{\"id\":30280,\"baseUrl\":\"https://qa.invalid/audio.m4s\",\"codecs\":\"mp4a.40.2\"}]}}}";
+                    return response(chain.request(), 200, json.getBytes("UTF-8"), "application/json", null);
+                }
                 playCalls.incrementAndGet();json="{\"code\":0,\"data\":{\"quality\":16,\"durl\":[{\"url\":\"https://qa.invalid/video.mp4\",\"backup_url\":[]}],\"accept_quality\":[16],\"accept_description\":[\"360P\"]}}";
             }else if(path.endsWith("/v2"))json="{\"code\":0,\"data\":{\"subtitle\":{\"subtitles\":[]}}}";
             else if(path.endsWith(".xml")){
                 Deflater d=new Deflater(6,true);d.setInput("<i/>".getBytes("UTF-8"));d.finish();byte[] b=new byte[80];int n=d.deflate(b);d.end();
                 return response(chain.request(),200,Arrays.copyOf(b,n),"application/octet-stream",null);
+            }else if (path.endsWith(".m4s")) {
+                mediaCalls.incrementAndGet();
+                String fixture = path.endsWith("/audio.m4s") ? "cache-aac.m4a" : "cache-4k-hevc.mp4";
+                try (InputStream in = ui.getContext().getAssets().open(fixture);
+                     ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                    byte[] block = new byte[4096];
+                    for (int n; (n = in.read(block)) != -1;) out.write(block, 0, n);
+                    return response(chain.request(), 200, out.toByteArray(), "video/mp4", null);
+                }
             }else if(path.endsWith("cover.png"))return response(chain.request(),500,new byte[0],"image/png",null);
             else if(path.endsWith("video.mp4")){
                 mediaCalls.incrementAndGet();range=chain.request().header("Range");
@@ -106,6 +124,36 @@ public class DownloadFailureInstrumentedTest {
         mode="pause";DownloadService.start(id);assertTrue(entered.await(8,TimeUnit.SECONDS));DownloadService.pause();release.countDown();
         await(()->!DownloadService.started&&DownloadService.section==null);assertNotNull(row());assertEquals("none",row().state);assertEquals("",row().lastError);
         assertTrue(new File(folder,".DOWNLOADING").exists());
+    }
+    @Test public void fourKDownloadListsRealDashesAndWritesAnOfflineMp4WithSound() throws Exception {
+        Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 24);
+        mode = "dash";
+        com.RobinNotBad.BiliClient.model.PlayerData request = row().toPlayerData();
+        com.RobinNotBad.BiliClient.api.PlayerApi.getDownloadQualities(request);
+        assertArrayEquals(new int[]{120, 80}, request.qnValueList);
+        DownloadSqlHelper helper = new DownloadSqlHelper(context);
+        try {
+            helper.getWritableDatabase().execSQL("UPDATE download SET qn=120 WHERE id=?", new Object[]{id});
+        } finally {
+            helper.close();
+        }
+        DownloadService.start(id);
+        await(() -> !DownloadService.started && (row() == null || "error".equals(row().state)));
+        assertNull(row() == null ? null : row().lastError, row());
+        assertEquals(2, mediaCalls.get());
+        assertFalse(new File(folder, ".DOWNLOADING").exists());
+        android.media.MediaExtractor extractor = new android.media.MediaExtractor();
+        try {
+            extractor.setDataSource(new File(folder, "video.mp4").getAbsolutePath());
+            assertEquals(2, extractor.getTrackCount());
+            android.media.MediaFormat video = extractor.getTrackFormat(0);
+            assertEquals("video/hevc", video.getString(android.media.MediaFormat.KEY_MIME));
+            assertEquals(3840, video.getInteger(android.media.MediaFormat.KEY_WIDTH));
+            assertEquals(2160, video.getInteger(android.media.MediaFormat.KEY_HEIGHT));
+            assertEquals("audio/mp4a-latm", extractor.getTrackFormat(1).getString(android.media.MediaFormat.KEY_MIME));
+        } finally {
+            extractor.release();
+        }
     }
     @Test public void versionFiveMigrationPreservesQueuedTaskAndAddsEmptyReason() {
         SQLiteDatabase db=SQLiteDatabase.create(null);DownloadSqlHelper helper=new DownloadSqlHelper(context);

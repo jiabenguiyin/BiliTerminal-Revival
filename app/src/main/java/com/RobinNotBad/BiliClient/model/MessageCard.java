@@ -20,12 +20,15 @@ public class MessageCard {
     /** Content id from item.uri/item_id; subjectId remains the reply oid. */
     public long contentId;
     public String itemUri;
+    public String nativeUri;
     public int businessId;
     public String itemType;
     public int getType;
     public long sourceId;
     public long rootId;
     public long targetId;
+    public boolean readStateKnown;
+    public boolean isNew;
 
     public static class Cursor {
         public final boolean is_end;

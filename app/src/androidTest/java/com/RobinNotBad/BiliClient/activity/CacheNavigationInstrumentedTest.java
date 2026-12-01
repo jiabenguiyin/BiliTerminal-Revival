@@ -6,6 +6,8 @@ import android.graphics.*;
 import android.os.SystemClock;
 import android.view.*;
 import android.widget.*;
+import androidx.appcompat.app.AlertDialog;
+import androidx.recyclerview.widget.RecyclerView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import com.RobinNotBad.BiliClient.R;
@@ -189,6 +191,100 @@ public class CacheNavigationInstrumentedTest {
         Instrumentation.ActivityMonitor menu=ui.addMonitor(MenuActivity.class.getName(),new Instrumentation.ActivityResult(0,null),true);
         try{tap(cache.findViewById(R.id.top));await(()->menu.getHits()==1);}finally{ui.removeMonitor(menu);}
         capture(cache,"cache-nonempty-navigation.png");
+    }
+
+    @Test public void longPressSelectsCacheAndDeletesOnlyCheckedVideos() throws Exception {
+        for (String name : new String[]{"甲", "乙", "丙"}) createMedia(new File(directory, name));
+        openCache();
+        AlertDialog choice = openCacheSelection(cache, 1);
+        ui.runOnMainSync(() -> {
+            assertEquals(3, choice.getListView().getCount());
+            assertTrue(choice.getListView().isItemChecked(0));
+            choice.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
+        });
+        assertEquals(3, directory.listFiles(File::isDirectory).length);
+
+        String[] names = deleteFirstTwo(openCacheSelection(cache, 1));
+        await(() -> {
+            RecyclerView list = cache.findViewById(R.id.recyclerView);
+            return list.getAdapter().getItemCount() == 2;
+        });
+        assertFalse(new File(directory, names[0]).exists());
+        assertFalse(new File(directory, names[1]).exists());
+        assertTrue(new File(directory, names[2]).isDirectory());
+    }
+
+    @Test public void longPressDeletesSelectedPartsAndKeepsUnfinishedDownloads() throws Exception {
+        File collection = new File(directory, "测试分P");
+        assertTrue(collection.mkdir());
+        for (String name : new String[]{"P1", "P2", "P3"}) createMedia(new File(collection, name));
+        File pending = new File(collection, "P4");
+        createMedia(pending);
+        assertTrue(new File(pending, ".DOWNLOADING").createNewFile());
+
+        openCache();
+        AlertDialog choice = openCacheSelection(cache, 1);
+        ui.runOnMainSync(() -> choice.getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+        await(() -> !((androidx.swiperefreshlayout.widget.SwipeRefreshLayout)
+                cache.findViewById(R.id.swipeRefreshLayout)).isRefreshing() && !choice.isShowing());
+        assertTrue(new File(collection, "P1").isDirectory());
+        assertTrue(pending.isDirectory());
+
+        Instrumentation.ActivityMonitor monitor = ui.addMonitor(LocalPageChooseActivity.class.getName(), null, false);
+        Activity parts;
+        try {
+            RecyclerView list = cache.findViewById(R.id.recyclerView);
+            await(() -> list.findViewHolderForAdapterPosition(1) != null);
+            ui.runOnMainSync(() -> assertTrue(list.findViewHolderForAdapterPosition(1).itemView.performClick()));
+            parts = monitor.waitForActivityWithTimeout(5000);
+            assertNotNull(parts);
+            owners.add(parts);
+        } finally {
+            ui.removeMonitor(monitor);
+        }
+        String[] names = deleteFirstTwo(openCacheSelection(parts, 0));
+        RecyclerView list = parts.findViewById(R.id.recyclerView);
+        await(() -> list.getAdapter().getItemCount() == 1);
+        assertFalse(new File(collection, names[0]).exists());
+        assertFalse(new File(collection, names[1]).exists());
+        assertTrue(new File(collection, names[2]).isDirectory());
+        assertTrue(new File(pending, ".DOWNLOADING").isFile());
+    }
+
+    private void createMedia(File folder) throws IOException {
+        assertTrue(folder.mkdir());
+        try (FileOutputStream media = new FileOutputStream(new File(folder, "video.mp4"))) {
+            media.write(1);
+        }
+    }
+
+    private AlertDialog openCacheSelection(Activity owner, int position) throws Exception {
+        RecyclerView list = owner.findViewById(R.id.recyclerView);
+        await(() -> list.findViewHolderForAdapterPosition(position) != null);
+        ui.runOnMainSync(() -> assertTrue(list.findViewHolderForAdapterPosition(position).itemView.performLongClick()));
+        java.lang.reflect.Field field = owner.getClass().getDeclaredField("deleteDialog");
+        field.setAccessible(true);
+        AlertDialog dialog = (AlertDialog) field.get(owner);
+        assertNotNull(dialog);
+        assertTrue(dialog.isShowing());
+        return dialog;
+    }
+
+    private String[] deleteFirstTwo(AlertDialog choice) {
+        String[] names = new String[3];
+        ui.runOnMainSync(() -> {
+            ListView rows = choice.getListView();
+            assertEquals(3, rows.getCount());
+            assertTrue(rows.isItemChecked(0));
+            for (int i = 0; i < names.length; i++) names[i] = rows.getItemAtPosition(i).toString();
+            rows.performItemClick(rows.getChildAt(1), 1, rows.getItemIdAtPosition(1));
+            assertTrue(rows.isItemChecked(1));
+            assertFalse(rows.isItemChecked(2));
+            assertEquals(context.getString(R.string.favorite_remove_selected, 2),
+                    choice.getButton(AlertDialog.BUTTON_POSITIVE).getText().toString());
+            choice.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        });
+        return names;
     }
     @Test public void storageEntryHasVisibleIconAndStillOpensStorage()throws Exception{
         SettingMainActivity settings=launch(SettingMainActivity.class);await(()->settings.findViewById(R.id.storageSetting)!=null);

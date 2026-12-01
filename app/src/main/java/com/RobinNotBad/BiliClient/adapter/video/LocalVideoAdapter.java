@@ -40,6 +40,7 @@ public class LocalVideoAdapter extends RecyclerView.Adapter<RecyclerView.ViewHol
     final Context context;
     final ArrayList<LocalVideo> localVideoList;
     OnItemLongClickListener longClickListener;
+    private boolean playbackEnabled = true;
 
     public LocalVideoAdapter(Context context, ArrayList<LocalVideo> localVideoList) {
         this.context = context;
@@ -48,6 +49,10 @@ public class LocalVideoAdapter extends RecyclerView.Adapter<RecyclerView.ViewHol
 
     public void setOnLongClickListener(OnItemLongClickListener listener) {
         this.longClickListener = listener;
+    }
+
+    public void setPlaybackEnabled(boolean enabled) {
+        playbackEnabled = enabled;
     }
 
     @NonNull
@@ -75,6 +80,7 @@ public class LocalVideoAdapter extends RecyclerView.Adapter<RecyclerView.ViewHol
             ((LocalVideoHolder) holder).showLocalVideo(localVideo, context);
 
             holder.itemView.setOnClickListener(view -> {
+                if (!playbackEnabled || holder.getAdapterPosition() == RecyclerView.NO_POSITION) return;
                 if (localVideo.videoFileList != null && localVideo.videoFileList.size() == 1) {
                     PlayerData playerData = new PlayerData(PlayerData.TYPE_LOCAL);
                     String mediaPath = localVideo.videoFileList.get(0);
@@ -83,6 +89,7 @@ public class LocalVideoAdapter extends RecyclerView.Adapter<RecyclerView.ViewHol
                         playerData.danmakuUrl = localVideo.danmakuFileList.get(0);
                     }
                     playerData.title = localVideo.title;
+                    playerData.cover = localVideo.cover;
 
                     try {
                         Intent player = PlayerApi.jumpToPlayer(playerData);
@@ -113,14 +120,16 @@ public class LocalVideoAdapter extends RecyclerView.Adapter<RecyclerView.ViewHol
                     intent.putExtra("folderLocator", localVideo.folderLocator);
                     intent.putExtra("audioOnlyList", localVideo.audioOnlyList);
                     intent.putExtra("title", localVideo.title);
+                    intent.putExtra("cover", localVideo.cover);
                     com.RobinNotBad.BiliClient.player.CachedPlaybackSnapshot.start(context, intent,
                             localVideoList, localVideo, localVideo.videoFileList.get(0));
                 }
             });
 
             holder.itemView.setOnLongClickListener(view -> {
-                if (longClickListener != null) {
-                    longClickListener.onItemLongClick(realPosition);
+                int current = holder.getAdapterPosition();
+                if (longClickListener != null && current > 0) {
+                    longClickListener.onItemLongClick(current - 1);
                     return true;
                 } else
                     return false;

@@ -180,6 +180,21 @@ public final class VideoStorageUtil {
         }
     }
 
+    public static boolean deleteCompletedCache(Context context, String locator) {
+        if (locator == null || locator.isEmpty()) return false;
+        try {
+            Node node = fromLocator(context, locator);
+            if (node == null || !node.exists()) return true;
+            if (!node.isDirectory() || node.find(".DOWNLOADING") != null) return false;
+            for (Node child : node.listChildren()) {
+                if (child.isDirectory() && child.find(".DOWNLOADING") != null) return false;
+            }
+            return node.deleteRecursive();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     public static File copyContentToCache(Context context, String uriString, String fileName) throws IOException {
         Uri uri = Uri.parse(uriString);
         File out = new File(context.getCacheDir(), fileName);

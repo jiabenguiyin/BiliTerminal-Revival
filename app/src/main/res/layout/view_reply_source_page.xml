@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.google.android.material.button.MaterialButton xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/reply_source_page"
+    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:layout_marginLeft="@dimen/activity_padding_horizontal"
+    android:layout_marginRight="@dimen/activity_padding_horizontal"
+    android:layout_marginTop="@dimen/list_margin_vertical"
+    android:layout_marginBottom="@dimen/list_margin_vertical"
+    android:gravity="center"
+    android:minHeight="44dp"
+    android:text="@string/reply_enter_source_page"
+    android:textSize="13sp" />

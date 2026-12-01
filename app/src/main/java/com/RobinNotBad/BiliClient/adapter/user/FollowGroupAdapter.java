@@ -85,16 +85,18 @@ public class FollowGroupAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
             if (group.tag.tagid == tagid) {
                 group.users.clear();
                 group.users.addAll(users);
+                group.tag.count = users.size();
+                group.loading = false;
                 notifyDataSetChanged();
                 break;
             }
         }
     }
 
-    public void addGroupUsers(int tagid, List<UserInfo> users) {
+    public void setGroupLoading(int tagid, boolean loading) {
         for (GroupItem group : groupList) {
             if (group.tag.tagid == tagid) {
-                group.users.addAll(users);
+                group.loading = loading;
                 notifyDataSetChanged();
                 break;
             }
@@ -109,7 +111,8 @@ public class FollowGroupAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
             
             if (newExpanded) {
                 for (GroupItem group : groupList) {
-                    if (group.tag.tagid == tagid && group.users.isEmpty() && expandListener != null) {
+                    if (group.tag.tagid == tagid && group.tag.count > 0 && !group.loading
+                            && group.users.isEmpty() && expandListener != null) {
                         expandListener.onGroupExpand(tagid);
                         break;
                     }
@@ -248,7 +251,8 @@ public class FollowGroupAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
             if (group != null) {
                 GroupHolder groupHolder = (GroupHolder) holder;
                 groupHolder.groupName.setText(group.tag.name);
-                groupHolder.groupCount.setText(group.tag.count + " 位成员");
+                groupHolder.groupCount.setText(group.loading ? context.getString(R.string.follow_group_loading)
+                        : context.getString(R.string.follow_group_member_count, group.tag.count));
                 
                 Boolean expanded = expandedMap.get(group.tag.tagid);
                 float targetRotation = (expanded != null && expanded) ? 90f : 0f;
@@ -348,6 +352,7 @@ public class FollowGroupAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
     private static class GroupItem {
         final FollowTag tag;
         final List<UserInfo> users;
+        boolean loading;
 
         GroupItem(FollowTag tag, List<UserInfo> users) {
             this.tag = tag;
