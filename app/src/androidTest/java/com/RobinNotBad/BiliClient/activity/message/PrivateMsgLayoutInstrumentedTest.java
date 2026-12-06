@@ -1,6 +1,7 @@
 package com.RobinNotBad.BiliClient.activity.message;
 
 import android.app.Instrumentation;
+import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -19,6 +20,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
 import com.RobinNotBad.BiliClient.R;
+import com.RobinNotBad.BiliClient.activity.EmoteActivity;
 import com.RobinNotBad.BiliClient.model.PrivateMessage;
 import com.RobinNotBad.BiliClient.util.NetWorkUtil;
 import com.RobinNotBad.BiliClient.util.SharedPreferencesUtil;
@@ -34,6 +36,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -45,6 +48,66 @@ import static org.junit.Assert.*;
 
 @RunWith(AndroidJUnit4.class)
 public class PrivateMsgLayoutInstrumentedTest {
+    @Test public void emojiPickerInsertsAtTheCursorWithoutSending() throws Exception {
+        Instrumentation ui = InstrumentationRegistry.getInstrumentation();
+        Field clientField = NetWorkUtil.class.getDeclaredField("INSTANCE");
+        clientField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        AtomicReference<OkHttpClient> clients = (AtomicReference<OkHttpClient>) clientField.get(null);
+        OkHttpClient oldClient = clients.get();
+        AtomicInteger panelRequests = new AtomicInteger(), sends = new AtomicInteger();
+        clients.set(new OkHttpClient.Builder().addInterceptor(chain -> {
+            String path = chain.request().url().encodedPath();
+            String body = "{\"code\":0,\"data\":{\"messages\":null,\"has_more\":0}}";
+            if (path.endsWith("/panel/web")) {
+                assertEquals("im", chain.request().url().queryParameter("business"));
+                panelRequests.incrementAndGet();
+                body = "{\"code\":0,\"data\":{\"packages\":null}}";
+            } else if (path.contains("send_msg")) sends.incrementAndGet();
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200)
+                    .message("fixture").body(ResponseBody.create(MediaType.parse("application/json"), body)).build();
+        }).build());
+        Instrumentation.ActivityMonitor monitor = ui.addMonitor(EmoteActivity.class.getName(), null, false);
+        PrivateMsgActivity chat = null;
+        Activity picker = null;
+        try {
+            chat = (PrivateMsgActivity) ui.startActivitySync(new Intent(ui.getTargetContext(), PrivateMsgActivity.class)
+                    .putExtra("uid", 123L).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            PrivateMsgActivity host = chat;
+            ui.runOnMainSync(() -> {
+                host.contentEt.setText("甲乙");
+                host.contentEt.setSelection(1);
+                host.pickEmoteBtn.performClick();
+            });
+            picker = ui.waitForMonitorWithTimeout(monitor, 5000L);
+            assertNotNull(picker);
+            Activity panel = picker;
+            AtomicReference<View> firstCell = new AtomicReference<>();
+            long until = SystemClock.uptimeMillis() + 8000L;
+            while (firstCell.get() == null && SystemClock.uptimeMillis() < until) {
+                ui.runOnMainSync(() -> {
+                    androidx.recyclerview.widget.RecyclerView list = panel.findViewById(R.id.recyclerView);
+                    if (list != null && list.getChildCount() > 0) firstCell.set(list.getChildAt(0));
+                });
+                if (firstCell.get() == null) SystemClock.sleep(50L);
+            }
+            assertNotNull(firstCell.get());
+            ui.runOnMainSync(() -> firstCell.get().performClick());
+            until = SystemClock.uptimeMillis() + 5000L;
+            while (!"甲😀乙".contentEquals(host.contentEt.getText()) && SystemClock.uptimeMillis() < until)
+                SystemClock.sleep(50L);
+            assertEquals("甲😀乙", host.contentEt.getText().toString());
+            assertEquals(1, panelRequests.get());
+            assertEquals(0, sends.get());
+        } finally {
+            if (picker != null) ui.runOnMainSync(picker::finish);
+            if (chat != null) ui.runOnMainSync(chat::finish);
+            ui.removeMonitor(monitor);
+            ui.waitForIdleSync();
+            clients.set(oldClient);
+        }
+    }
+
     @Test public void inputStaysAtBottomWithEmptyAndNineImagePreviews() throws Exception {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         Field clientField = NetWorkUtil.class.getDeclaredField("INSTANCE");
@@ -169,14 +232,20 @@ public class PrivateMsgLayoutInstrumentedTest {
                         View row = root.findViewById(R.id.message_input_row);
                         View composer = root.findViewById(R.id.layout_input);
                         ImageButton pick = root.findViewById(R.id.pick_image_btn);
+                        ImageButton emote = root.findViewById(R.id.pick_private_emote_btn);
                         ImageButton send = root.findViewById(R.id.send_btn);
                         assertEquals("Composer floated away from bottom", height, composer.getBottom());
                         assertTrue(input.getWidth() > 0);
-                        assertTrue(input.getRight() <= pick.getLeft());
+                        assertTrue(input.getRight() <= emote.getLeft());
+                        assertTrue(emote.getRight() <= pick.getLeft());
                         assertTrue(pick.getRight() <= send.getLeft());
                         assertEquals(row.getHeight(), send.getBottom());
                         assertEquals(send.getBottom(), pick.getBottom());
-                        assertTrue(composer.getTop() >= root.findViewById(R.id.top).getBottom());
+                        int headerBottom = root.findViewById(R.id.top).getBottom();
+                        assertTrue("Composer overlaps header at " + widthDp + "dp, preview=" + showPreview
+                                        + ", inputHeight=" + input.getHeight() + ", top=" + composer.getTop()
+                                        + ", headerBottom=" + headerBottom,
+                                composer.getTop() >= headerBottom);
                     }
                 }
             }

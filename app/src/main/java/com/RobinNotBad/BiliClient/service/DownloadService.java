@@ -10,22 +10,24 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 
+import androidx.annotation.MainThread;
 import androidx.core.app.NotificationCompat;
 
 import com.RobinNotBad.BiliClient.BiliTerminal;
 import com.RobinNotBad.BiliClient.R;
-import com.RobinNotBad.BiliClient.activity.base.InstanceActivity;
 import com.RobinNotBad.BiliClient.activity.video.local.DownloadListActivity;
-import com.RobinNotBad.BiliClient.activity.video.local.LocalListActivity;
 import com.RobinNotBad.BiliClient.api.PlayerApi;
 import com.RobinNotBad.BiliClient.helper.sql.DownloadSqlHelper;
 import com.RobinNotBad.BiliClient.model.DownloadSection;
 import com.RobinNotBad.BiliClient.model.PlayerData;
 import com.RobinNotBad.BiliClient.model.SubtitleLink;
 import com.RobinNotBad.BiliClient.util.CenterThreadPool;
+import com.RobinNotBad.BiliClient.util.CachedVideoMuxer;
 import com.RobinNotBad.BiliClient.util.GlideUtil;
 import com.RobinNotBad.BiliClient.util.FileUtil;
 import com.RobinNotBad.BiliClient.util.Logu;
@@ -40,15 +42,23 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.zip.Inflater;
 
+import okhttp3.HttpUrl;
 import okhttp3.Response;
 
 public class DownloadService extends Service {
+    private static final Handler CACHE_UI = new Handler(Looper.getMainLooper());
+    private static final Set<Runnable> CACHE_COMPLETION_LISTENERS = new HashSet<>();
+
     public static volatile boolean started;
     public static volatile int exitCode;
     public static volatile float percent = -1;
@@ -163,27 +173,28 @@ public class DownloadService extends Service {
                 failureDetail = null;
 
                 // 获取视频链接
-                String url_video, url_danmaku, url_audio;
+                PlayerData data = section.toPlayerData();
                 try {
-                    PlayerData data = section.toPlayerData();
 
                     // 如果是仅音频下载，使用DASH格式获取音频流
-                    if (section.isAudioOnly()) {
+                    if(section.episodeId>0){
+                        if(section.accountMid>0&&section.accountMid!=com.RobinNotBad.BiliClient.util.SharedPreferencesUtil.getLong("mid",0))
+                            throw new JSONException("该番剧缓存任务属于其他账号，请切回原账号后重试");
+                        com.RobinNotBad.BiliClient.api.BangumiDownloadApi.resolve(data);
+                        if(data.qn!=section.qn)throw new JSONException("所选缓存画质暂不可用，请删除该任务后重新选择可用画质");
+                        if(section.accountMid>0&&section.accountMid!=com.RobinNotBad.BiliClient.util.SharedPreferencesUtil.getLong("mid",0))
+                            throw new JSONException("账号已变化，请切回原账号后重试缓存");
+                    } else if (section.isAudioOnly()) {
                         // Queued/retried downloads must use a fresh URL; the address
                         // saved when the task was created may already have expired.
                         PlayerApi.getAudioForDownload(data);
-                        url_audio = data.audioUrl;
-                        url_video = null; // 仅音频模式不需要视频
                     } else {
-                        PlayerApi.getVideo(data, true);
-                        url_video = data.videoUrl;
-                        url_audio = null;
+                        PlayerApi.getVideoForDownload(data);
                     }
-                    url_danmaku = data.danmakuUrl;
                 } catch (JSONException e) {
                     failed = true;
                     exitCode = ERR_JSON;
-                    failureDetail = "下载链接获取失败，请稍后重试";
+                    failureDetail = downloadLinkFailure(e);
                     setFailure(section.id, failureDetail);
                     refreshDownloadList();
                     continue;
@@ -231,16 +242,16 @@ public class DownloadService extends Service {
                             if (!section.isAudioOnly()) {
                                 toastState("下载字幕");
                                 result = downSubtitles(section.aid, section.cid, path);
-                                if (result != NORMAL) {
+                                if (result != NORMAL && (section.episodeId<=0||result==EXIT_PAUSED||result==EXIT_DELETED)) {
                                     failed = true;
                                     exitCode = result;
                                     continue;
                                 }
 
                                 toastState("下载弹幕");
-                                result = downDanmaku(url_danmaku,
+                                result = downDanmaku(data.danmakuUrl,
                                         path.getOrCreateFile("danmaku.xml", "text/xml"));
-                                if (result != NORMAL) {
+                                if (result != NORMAL && (section.episodeId<=0||result==EXIT_PAUSED||result==EXIT_DELETED)) {
                                     failed = true;
                                     exitCode = result;
                                     continue;
@@ -249,12 +260,11 @@ public class DownloadService extends Service {
 
                             if (section.isAudioOnly()) {
                                 toastState("下载音频");
-                                result = downFile(url_audio,
+                                result = downFile(data.audioUrl, data.audioBackupUrls,
                                         path.getOrCreateFile("audio.m4a", "audio/mp4"));
                             } else {
                                 toastState("下载视频");
-                                result = downFile(url_video,
-                                        path.getOrCreateFile("video.mp4", "video/mp4"));
+                                result = downloadVideo(data, path);
                             }
                             if (result != NORMAL) {
                                 failed = true;
@@ -280,16 +290,16 @@ public class DownloadService extends Service {
                             if (!section.isAudioOnly()) {
                                 toastState("下载字幕");
                                 result = downSubtitles(section.aid, section.cid, path);
-                                if (result != NORMAL) {
+                                if (result != NORMAL && (section.episodeId<=0||result==EXIT_PAUSED||result==EXIT_DELETED)) {
                                     failed = true;
                                     exitCode = result;
                                     continue;
                                 }
 
                                 toastState("下载弹幕");
-                                result = downDanmaku(url_danmaku,
+                                result = downDanmaku(data.danmakuUrl,
                                         path.getOrCreateFile("danmaku.xml", "text/xml"));
-                                if (result != NORMAL) {
+                                if (result != NORMAL && (section.episodeId<=0||result==EXIT_PAUSED||result==EXIT_DELETED)) {
                                     failed = true;
                                     exitCode = result;
                                     continue;
@@ -298,12 +308,11 @@ public class DownloadService extends Service {
 
                             if (section.isAudioOnly()) {
                                 toastState("下载音频");
-                                result = downFile(url_audio,
+                                result = downFile(data.audioUrl, data.audioBackupUrls,
                                         path.getOrCreateFile("audio.m4a", "audio/mp4"));
                             } else {
                                 toastState("下载视频");
-                                result = downFile(url_video,
-                                        path.getOrCreateFile("video.mp4", "video/mp4"));
+                                result = downloadVideo(data, path);
                             }
                             if (result != NORMAL) {
                                 failed = true;
@@ -314,12 +323,16 @@ public class DownloadService extends Service {
                     }
 
                     com.RobinNotBad.BiliClient.player.CachedCollectionMetadata.writeCompleted(this, section, path);
-                    notifyCompletion("下载成功：\n" + section.name_short, (int) section.id);
-
-                    if (fileSign != null) fileSign.deleteRecursive();
+                    if (fileSign != null && !fileSign.deleteRecursive()) {
+                        failed = true;
+                        exitCode = ERR_FILE;
+                        failureDetail = "缓存已写入，但无法更新完成状态，请检查存储权限后重试";
+                        continue;
+                    }
                     deleteSection(section.id);
                     completed++;
-                    refreshLocalList();
+                    notifyCacheCompleted();
+                    notifyCompletion("下载成功：\n" + section.name_short, (int) section.id);
                     section = null;
                 } catch (IOException e) {
                     failed = true;
@@ -411,7 +424,7 @@ public class DownloadService extends Service {
         }
 
         deleteSection(section.id);
-        refreshLocalList();
+        notifyCacheCompleted();
     }
 
     private void toastState(String newState) {
@@ -490,10 +503,20 @@ public class DownloadService extends Service {
         }
     }
 
-    private void refreshLocalList() {
-        InstanceActivity instance = BiliTerminal.getInstanceActivityOnTop();
-        if (instance instanceof LocalListActivity && !instance.isDestroyed())
-            ((LocalListActivity) (instance)).refresh();
+    @MainThread
+    public static void addCacheCompletionListener(Runnable listener) {
+        CACHE_COMPLETION_LISTENERS.add(listener);
+    }
+
+    @MainThread
+    public static void removeCacheCompletionListener(Runnable listener) {
+        CACHE_COMPLETION_LISTENERS.remove(listener);
+    }
+
+    private void notifyCacheCompleted() {
+        CACHE_UI.post(() -> {
+            for (Runnable listener : new ArrayList<>(CACHE_COMPLETION_LISTENERS)) listener.run();
+        });
     }
 
     private int downSubtitles(long aid, long cid, VideoStorageUtil.Node folder) {
@@ -518,7 +541,56 @@ public class DownloadService extends Service {
         return NORMAL;
     }
 
+    private String downloadLinkFailure(JSONException error) {
+        if (error instanceof PlayerApi.PlayApiException) {
+            int code = ((PlayerApi.PlayApiException) error).code;
+            if (code == -101) return "获取下载链接需要登录 B 站（-101）";
+            return "获取下载链接失败，B 站返回代码 " + code + "，请确认该分 P 可以播放";
+        }
+        String message = error.getMessage();
+        if (message != null && (section.episodeId > 0 || message.startsWith("所选清晰度"))) return message;
+        return "B 站未返回可用的下载链接，请确认该分 P 可以播放或重新选择画质";
+    }
+
+    private int downloadVideo(PlayerData data, VideoStorageUtil.Node folder) throws IOException {
+        String videoUrl = data.videoUrl;
+        String audioUrl = data.audioUrl;
+        if (audioUrl == null || audioUrl.isEmpty() || Build.VERSION.SDK_INT < 18) {
+            return downFile(videoUrl, data.videoBackupUrls, folder.getOrCreateFile("video.mp4", "video/mp4"));
+        }
+        VideoStorageUtil.Node video = downloadTrack(folder, videoUrl, "video");
+        int result = downFile(videoUrl, data.videoBackupUrls, video);
+        if (result != NORMAL) return result;
+        toastState("下载音轨");
+        VideoStorageUtil.Node audio = downloadTrack(folder, audioUrl, "audio");
+        result = downFile(audioUrl, data.audioBackupUrls, audio);
+        if (result != NORMAL) return result;
+        toastState("合并音视频");
+        try {
+            if (!CachedVideoMuxer.merge(this, folder, video, audio, () -> !started)) return getStoppedExitCode();
+        } catch (IOException error) {
+            Logu.w("download", "Mux failed: " + error.getClass().getSimpleName());
+            return transferFailure(ERR_FILE, "合并音视频失败，请检查可用空间或重新选择画质");
+        }
+        for (VideoStorageUtil.Node child : folder.listChildren()) {
+            String name = child.getName();
+            if (name != null && name.startsWith(".cache-dash-") && child.isFile()) child.deleteRecursive();
+        }
+        return NORMAL;
+    }
+
+    private static VideoStorageUtil.Node downloadTrack(VideoStorageUtil.Node folder, String url, String kind)
+            throws IOException {
+        String path = android.net.Uri.parse(url).getPath();
+        String stream = Integer.toHexString(path == null ? url.hashCode() : path.hashCode());
+        return folder.getOrCreateFile(".cache-dash-" + kind + "-" + stream + ".m4s", "application/octet-stream");
+    }
+
     private int downFile(String url, VideoStorageUtil.Node file) throws IOException {
+        return downFile(url, Collections.emptyList(), file);
+    }
+
+    private int downFile(String url, List<String> backups, VideoStorageUtil.Node file) throws IOException {
         long existingSize = file.isFile() ? file.length() : 0L;
         ArrayList<String> headers = new ArrayList<>(NetWorkUtil.webHeaders);
         if (existingSize > 0L) {
@@ -528,12 +600,14 @@ public class DownloadService extends Service {
 
         Response response;
         try {
-            response = NetWorkUtil.getDownload(url, headers);
+            response = openDownload(url, backups, headers);
         } catch (IOException e) {
+            if (!started) return getStoppedExitCode();
             return transferFailure(ERR_NETWORK, "网络连接中断");
         }
 
         try (Response closeableResponse = response) {
+            if (!started) return getStoppedExitCode();
             if (response.code() == 416 && existingSize > 0L) {
                 String contentRange = response.header("Content-Range", "");
                 int slash = contentRange.lastIndexOf('/');
@@ -598,6 +672,32 @@ public class DownloadService extends Service {
                 return transferFailure(ERR_NETWORK, "文件未下载完整，已保留进度");
             return NORMAL;
         }
+    }
+
+    private Response openDownload(String primary, List<String> backups, ArrayList<String> headers) throws IOException {
+        List<String> urls = new ArrayList<>(3);
+        if (primary != null && HttpUrl.parse(primary) != null) urls.add(primary);
+        for (String backup : backups) {
+            if (urls.size() == 3) break;
+            if (backup != null && HttpUrl.parse(backup) != null && !urls.contains(backup)) urls.add(backup);
+        }
+        for (int index = 0; index < urls.size() && started; index++) {
+            boolean last = index + 1 == urls.size();
+            Response response;
+            try {
+                response = NetWorkUtil.getDownload(urls.get(index), headers);
+            } catch (IOException error) {
+                if (last || !started) throw error;
+                continue;
+            }
+            // Try only addresses for this representation already supplied by the playback API.
+            // Preserve explicit denials and rate limits, and never restart a partially written transfer.
+            int code = response.code();
+            if (last || !started || code < 500 || code >= 600 || code == 511
+                    || response.header("Retry-After") != null) return response;
+            response.close();
+        }
+        throw new IOException("没有可用的下载地址");
     }
 
     private int getStoppedExitCode() {
@@ -974,6 +1074,30 @@ public class DownloadService extends Service {
                     database.close();
             }
         });
+    }
+
+    public static boolean queueBangumi(PlayerData data,String parent,String child,String cover)throws IOException {
+        if(data.type!=PlayerData.TYPE_BANGUMI||data.episodeId<=0||data.aid<=0||data.cid<=0||data.qn<=0)
+            throw new IOException("番剧缓存信息不完整");
+        if(data.mid!=com.RobinNotBad.BiliClient.util.SharedPreferencesUtil.getLong("mid",0))
+            throw new IOException("账号已变化，请重新选择剧集");
+        try(DownloadSqlHelper helper=new DownloadSqlHelper(BiliTerminal.context);
+            SQLiteDatabase db=helper.getWritableDatabase()){
+            db.beginTransaction();
+            try {
+                try(Cursor exists=db.rawQuery("select id from download where aid=? and cid=?",
+                        new String[]{String.valueOf(data.aid),String.valueOf(data.cid)})){
+                    if(exists.moveToFirst()){db.setTransactionSuccessful();return false;}
+                }
+                String mode=VideoStorageUtil.getCurrentMode(),ref=VideoStorageUtil.getCurrentReference();
+                VideoStorageUtil.taskDirectory(BiliTerminal.context,mode,ref,parent,child,true)
+                        .getOrCreateFile(".DOWNLOADING","application/octet-stream");
+                db.execSQL("insert into download(type,state,aid,cid,qn,title,child,cover,download_type,audio_url,storage_mode,storage_ref,episode_id,season_id,season_type,account_mid) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        new Object[]{"video_multi","none",data.aid,data.cid,data.qn,parent,child,GlideUtil.url(cover),
+                                "video","",mode,ref,data.episodeId,data.seasonId,data.seasonType,data.mid});
+                db.setTransactionSuccessful();return true;
+            }finally{db.endTransaction();}
+        }
     }
 
     public static void start(long first) {

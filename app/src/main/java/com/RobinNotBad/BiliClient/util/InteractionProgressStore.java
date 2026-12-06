@@ -41,22 +41,26 @@ public final class InteractionProgressStore {
         if (aid <= 0 || graphVersion <= 0) return;
         try {
             JSONObject root = new JSONObject(SharedPreferencesUtil.getString(PREF_KEY, "{}"));
-            Snapshot snapshot = new Snapshot();
-            snapshot.graphVersion = graphVersion;
-            snapshot.edgeId = Math.max(0L, edgeId);
-            snapshot.cid = Math.max(0L, cid);
-            snapshot.positionMs = Math.max(0L, positionMs);
-            if (variables != null) {
-                for (InteractionVideoData.InteractionHiddenVar variable : variables) {
-                    if (variable == null) continue;
-                    String key = !isEmpty(variable.idV2) ? variable.idV2 : variable.id;
-                    if (!isEmpty(key)) snapshot.variables.put(key, variable.value);
-                }
-            }
+            Snapshot snapshot = capture(graphVersion, edgeId, cid, positionMs, variables);
             root.put(String.valueOf(aid), toJson(snapshot));
             SharedPreferencesUtil.putString(PREF_KEY, root.toString());
         } catch (Exception ignored) {
         }
+    }
+
+    public static Snapshot capture(long graphVersion, long edgeId, long cid, long positionMs,
+                                   List<InteractionVideoData.InteractionHiddenVar> variables) {
+        Snapshot snapshot = new Snapshot();
+        snapshot.graphVersion = graphVersion;
+        snapshot.edgeId = Math.max(0L, edgeId);
+        snapshot.cid = Math.max(0L, cid);
+        snapshot.positionMs = Math.max(0L, positionMs);
+        if (variables != null) for (InteractionVideoData.InteractionHiddenVar variable : variables) {
+            if (variable == null) continue;
+            String key = !isEmpty(variable.idV2) ? variable.idV2 : variable.id;
+            if (!isEmpty(key)) snapshot.variables.put(key, variable.value);
+        }
+        return snapshot;
     }
 
     public static JSONObject toJson(Snapshot snapshot) throws JSONException {

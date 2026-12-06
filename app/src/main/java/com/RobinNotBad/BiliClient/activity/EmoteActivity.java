@@ -34,6 +34,8 @@ import com.RobinNotBad.BiliClient.util.MsgUtil;
 import com.bumptech.glide.Glide;
 import com.google.android.material.tabs.TabLayout;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ExecutionException;
@@ -61,7 +63,7 @@ public class EmoteActivity extends BaseActivity {
                 String from = getIntent().getStringExtra("from");
                 if (from == null) from = EmoteApi.BUSINESS_REPLY;
 
-                List<EmotePackage> packages = EmoteApi.getEmotes(from);
+                List<EmotePackage> packages = loadPackages(from);
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
                     loading.setVisibility(View.GONE);
@@ -103,9 +105,11 @@ public class EmoteActivity extends BaseActivity {
                                 if (finalI != 0) tab.setTabLabelVisibility(TabLayout.TAB_LABEL_VISIBILITY_UNLABELED);
                             });
 
+                            String icon = packages.get(finalI).url;
+                            if (icon == null || icon.isEmpty()) continue;
                             try {
                                 Drawable drawable = Glide.with(getApplicationContext()).asDrawable()
-                                        .load(packages.get(finalI).url)
+                                        .load(icon)
                                         .submit().get();
                                 runOnUiThread(() -> {
                                     TabLayout.Tab tab = tabLayout.getTabAt(finalI);
@@ -128,6 +132,30 @@ public class EmoteActivity extends BaseActivity {
                 });
             }
         });
+    }
+
+    private List<EmotePackage> loadPackages(String from) throws IOException, org.json.JSONException {
+        if (!EmoteApi.BUSINESS_PRIVATE_MESSAGE.equals(from)) return EmoteApi.getEmotes(from);
+
+        ArrayList<EmotePackage> packages = new ArrayList<>();
+        try {
+            List<EmotePackage> available = EmoteApi.getEmotes(from);
+            if (available != null) packages.addAll(available);
+        } catch (IOException | org.json.JSONException error) {
+            android.util.Log.w("EmoteActivity", "Private message emote panel: " + error.getClass().getSimpleName());
+        }
+
+        EmotePackage standard = new EmotePackage();
+        standard.text = getString(R.string.private_message_standard_emoji);
+        standard.type = 4; // The existing text-emote grid renders Unicode without an image request.
+        for (String value : new String[]{"😀", "😂", "😊", "😍", "😭", "😅", "😎", "🤔",
+                "😴", "😮", "👍", "👏", "🙏", "🎉", "❤️", "✨"}) {
+            Emote emote = new Emote();
+            emote.name = value;
+            standard.emotes.add(emote);
+        }
+        packages.add(standard);
+        return packages;
     }
 
     static class PagerAdapter extends FragmentPagerAdapter {

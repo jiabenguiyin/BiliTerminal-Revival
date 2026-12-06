@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.widget.TextView;
 
+import androidx.appcompat.app.AlertDialog;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.RobinNotBad.BiliClient.BiliTerminal;
@@ -24,9 +25,8 @@ import java.util.ArrayList;
 
 public class LocalPageChooseActivity extends BaseActivity {
 
-    private int longClickPosition = -1;
-    private long longClickTimestamp;
-    private boolean deleted = false;
+    private AlertDialog deleteDialog;
+    private boolean deleting;
 
     @SuppressLint("MissingInflatedId")
     @Override
@@ -34,7 +34,7 @@ public class LocalPageChooseActivity extends BaseActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_simple_list);
         RecyclerView recyclerView = findViewById(R.id.recyclerView);
-        findViewById(R.id.top).setOnClickListener(view -> finish());
+        setTopbarBackAction(this::finish);
         TextView textView = findViewById(R.id.pageName);
         textView.setText("请选择分页");
 
@@ -50,6 +50,7 @@ public class LocalPageChooseActivity extends BaseActivity {
 
         PageChooseAdapter adapter = new PageChooseAdapter(this, pageList);
         adapter.setOnItemClickListener(position -> {
+            if (deleting) return;
             if (!valid(position, pageList, videoFileList, danmakuFileList)) {
                 MsgUtil.showMsg("分页数据已变更，请重新进入");
                 return;
@@ -59,6 +60,7 @@ public class LocalPageChooseActivity extends BaseActivity {
             playerData.videoUrl = mediaPath;
             playerData.danmakuUrl = danmakuFileList.get(position);
             playerData.title = pageList.get(position);
+            playerData.cover = intent.getStringExtra("cover");
             try {
                 Intent player = PlayerApi.jumpToPlayer(playerData);
                 player.putExtra(com.RobinNotBad.BiliClient.player.CachedPlaybackSnapshot.TOKEN,
@@ -82,36 +84,46 @@ public class LocalPageChooseActivity extends BaseActivity {
         });
 
         adapter.setOnItemLongClickListener(position -> {
-            if (!valid(position, pageList, videoFileList, danmakuFileList)) return;
-            long timestamp = System.currentTimeMillis();
-            if (longClickPosition == position && timestamp - longClickTimestamp < 4000) {
-                String pageLocator = pageFolderLocators != null && position < pageFolderLocators.size()
-                        ? pageFolderLocators.remove(position) : null;
-                pageList.remove(position);
-                videoFileList.remove(position);
-                danmakuFileList.remove(position);
-                if (subtitleFolderLocators != null && position < subtitleFolderLocators.size()) {
-                    subtitleFolderLocators.remove(position);
-                }
-                if (audioOnlyList != null && position < audioOnlyList.size()) {
-                    audioOnlyList.remove(position);
-                }
+            if (deleting || (deleteDialog != null && deleteDialog.isShowing())
+                    || !valid(position, pageList, videoFileList, danmakuFileList)) return;
+            ArrayList<String> pages = new ArrayList<>(pageList);
+            ArrayList<String> locators = pageFolderLocators == null
+                    ? new ArrayList<>() : new ArrayList<>(pageFolderLocators);
+            deleteDialog = CacheDeleteDialog.show(this, pages, position, positions -> {
+                deleting = true;
                 CenterThreadPool.run(() -> {
-                    if (pageLocator != null) VideoStorageUtil.deleteLocator(this, pageLocator);
-                    if (pageList.isEmpty() && folderLocator != null) {
-                        VideoStorageUtil.deleteLocator(this, folderLocator);
+                    ArrayList<Integer> removed = new ArrayList<>();
+                    for (int index : positions) {
+                        if (index < locators.size() && valid(index, pages, videoFileList, danmakuFileList)
+                                && VideoStorageUtil.deleteCompletedCache(this, locators.get(index))) {
+                            removed.add(index);
+                        }
                     }
+                    if (removed.size() == pages.size()) deleteEmptyCollection(folderLocator);
+                    runOnUiThread(() -> {
+                        InstanceActivity instance = BiliTerminal.getInstanceActivityOnTop();
+                        if (instance instanceof LocalListActivity) ((LocalListActivity) instance).refresh();
+                        if (isDestroyed() || isFinishing()) return;
+                        for (int i = removed.size() - 1; i >= 0; i--) {
+                            int index = removed.get(i);
+                            pageList.remove(index);
+                            videoFileList.remove(index);
+                            danmakuFileList.remove(index);
+                            pageFolderLocators.remove(index);
+                            if (subtitleFolderLocators != null && index < subtitleFolderLocators.size()) {
+                                subtitleFolderLocators.remove(index);
+                            }
+                            if (audioOnlyList != null && index < audioOnlyList.size()) audioOnlyList.remove(index);
+                        }
+                        adapter.notifyDataSetChanged();
+                        deleting = false;
+                        MsgUtil.showMsg(removed.size() == positions.size()
+                                ? getString(R.string.cache_delete_success, removed.size())
+                                : getString(R.string.cache_delete_result, removed.size(), positions.size() - removed.size()));
+                        if (pageList.isEmpty()) finish();
+                    });
                 });
-                adapter.notifyItemRemoved(position);
-                adapter.notifyItemRangeChanged(position, pageList.size() - position);
-                MsgUtil.showMsg("删除成功");
-                longClickPosition = -1;
-                deleted = true;
-            } else {
-                longClickPosition = position;
-                longClickTimestamp = timestamp;
-                MsgUtil.showMsg("再次长按删除");
-            }
+            });
         });
 
         recyclerView.setLayoutManager(new CustomLinearManager(this));
@@ -125,12 +137,23 @@ public class LocalPageChooseActivity extends BaseActivity {
     }
 
 
+    private void deleteEmptyCollection(String locator) {
+        try {
+            VideoStorageUtil.Node collection = VideoStorageUtil.fromLocator(this, locator);
+            if (collection == null) return;
+            for (VideoStorageUtil.Node child : collection.listChildren()) {
+                // A new or incomplete part may exist outside the visible list.
+                if (child.isDirectory()) return;
+            }
+            VideoStorageUtil.deleteCompletedCache(this, locator);
+        } catch (java.io.IOException ignored) {
+            // The selected parts are already gone. Leave the parent metadata in place.
+        }
+    }
+
     @Override
     protected void onDestroy() {
-        InstanceActivity instance = BiliTerminal.getInstanceActivityOnTop();
-        if (deleted && instance instanceof LocalListActivity && !instance.isDestroyed()) {
-            ((LocalListActivity) instance).refresh();
-        }
+        if (deleteDialog != null) deleteDialog.dismiss();
         super.onDestroy();
     }
 }

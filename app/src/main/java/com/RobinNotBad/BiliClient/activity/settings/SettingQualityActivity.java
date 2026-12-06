@@ -68,7 +68,7 @@ public class SettingQualityActivity extends BaseActivity {
 
         setContentView(R.layout.activity_simple_list);
         RecyclerView recyclerView = findViewById(R.id.recyclerView);
-        findViewById(R.id.top).setOnClickListener(view -> {
+        setTopbarBackAction(() -> {
             setResult(RESULT_CANCELED);
             finish();
         });

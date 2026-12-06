@@ -1,0 +1,182 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical">
+
+    <ScrollView
+        android:id="@+id/audio_reader"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true"
+        android:scrollbars="none">
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:orientation="vertical">
+            <ImageView
+                android:id="@+id/audio_cover"
+                android:layout_width="80dp"
+                android:layout_height="45dp"
+                android:layout_marginBottom="6dp"
+                android:contentDescription="@null"
+                android:scaleType="centerCrop"
+                android:visibility="gone" />
+            <TextView
+                android:id="@+id/audio_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:maxLines="2"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/audio_subtitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="4dp"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:maxLines="1"
+                android:textColor="#BBBBBB"
+                android:textSize="10sp" />
+            <TextView
+                android:id="@+id/audio_caption"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/background_grey_cardview"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:paddingLeft="4dp"
+                android:paddingTop="2dp"
+                android:paddingRight="4dp"
+                android:paddingBottom="2dp"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp"
+                android:visibility="gone" />
+        </LinearLayout>
+    </ScrollView>
+
+    <TextView
+        android:id="@+id/audio_time"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:includeFontPadding="false"
+        android:textColor="#CCCCCC"
+        android:textSize="11sp" />
+    <SeekBar
+        android:id="@+id/audio_progress"
+        style="@style/Widget.AppCompat.SeekBar"
+        android:layout_width="match_parent"
+        android:layout_height="24dp"
+        android:contentDescription="@string/audio_progress_description" />
+
+    <LinearLayout
+        android:id="@+id/audio_transport"
+        android:layout_width="match_parent"
+        android:layout_height="42dp"
+        android:gravity="center">
+        <ImageButton
+            android:id="@+id/audio_previous"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/background_button_compat"
+            android:contentDescription="@string/audio_previous"
+            android:padding="7dp"
+            android:scaleType="fitCenter"
+            android:src="@android:drawable/ic_media_previous" />
+        <TextView
+            android:id="@+id/audio_rewind"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/background_button_compat"
+            android:gravity="center"
+            android:maxLines="1"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp" />
+        <ImageButton
+            android:id="@+id/audio_play"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1.35"
+            android:background="@drawable/background_button_compat"
+            android:contentDescription="@string/audio_play"
+            android:padding="7dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/btn_player_play" />
+        <TextView
+            android:id="@+id/audio_forward"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/background_button_compat"
+            android:gravity="center"
+            android:maxLines="1"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp" />
+        <ImageButton
+            android:id="@+id/audio_next"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/background_button_compat"
+            android:contentDescription="@string/audio_next"
+            android:padding="7dp"
+            android:scaleType="fitCenter"
+            android:src="@android:drawable/ic_media_next" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/audio_actions"
+        android:layout_width="match_parent"
+        android:layout_height="40dp"
+        android:gravity="center">
+        <ImageButton
+            android:id="@+id/audio_volume_down"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/background_button_compat"
+            android:contentDescription="@string/audio_volume_down"
+            android:padding="9dp"
+            android:scaleType="fitCenter"
+            android:src="@mipmap/soundcut" />
+        <ImageButton
+            android:id="@+id/audio_cc"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/background_button_compat"
+            android:contentDescription="@string/audio_subtitles"
+            android:padding="9dp"
+            android:scaleType="fitCenter"
+            android:src="@mipmap/subtitle_off" />
+        <ImageButton
+            android:id="@+id/audio_volume_up"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/background_button_compat"
+            android:contentDescription="@string/audio_volume_up"
+            android:padding="9dp"
+            android:scaleType="fitCenter"
+            android:src="@mipmap/soundadd" />
+        <TextView
+            android:id="@+id/audio_more"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/background_button_compat"
+            android:gravity="center"
+            android:text="@string/audio_more"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp" />
+    </LinearLayout>
+</LinearLayout>

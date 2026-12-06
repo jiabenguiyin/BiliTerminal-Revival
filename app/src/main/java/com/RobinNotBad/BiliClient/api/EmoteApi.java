@@ -16,6 +16,7 @@ import java.util.List;
 public class EmoteApi {
     public static final String BUSINESS_REPLY = "reply";
     public static final String BUSINESS_DYNAMIC = "dynamic";
+    public static final String BUSINESS_PRIVATE_MESSAGE = "im";
 
     /**
      * 获取表情包面板内容

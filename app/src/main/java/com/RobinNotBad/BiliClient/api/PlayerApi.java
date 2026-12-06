@@ -59,7 +59,7 @@ public class PlayerApi {
 
     public static void startDownloading(VideoInfo videoInfo, int page, int qn) {
         com.RobinNotBad.BiliClient.player.CachedCollectionMetadata.remember(videoInfo);
-        if (SharedPreferencesUtil.getBoolean("dev_download_old", false)) {
+        if (qn <= DashData.QN_720P && SharedPreferencesUtil.getBoolean("dev_download_old", false)) {
             Context context = BiliTerminal.context;
 
             Intent intent = new Intent(context, JumpToPlayerActivity.class)
@@ -107,6 +107,124 @@ public class PlayerApi {
                     qn, "audio_only", audioUrl);
     }
 
+    public static void getDownloadQualities(PlayerData data) throws IOException, JSONException {
+        if (android.os.Build.VERSION.SDK_INT >= 18) {
+            try {
+                DashData dash = requestDownloadDash(data);
+                if (downloadAudio(dash) != null) {
+                    ArrayList<Integer> qualities = new ArrayList<>();
+                    for (int qn : DashData.getSupportedQualityOrder()) {
+                        if (downloadVideo(dash, qn, android.os.Build.VERSION.SDK_INT) != null) qualities.add(qn);
+                    }
+                    if (!qualities.isEmpty()) {
+                        data.qnValueList = new int[qualities.size()];
+                        for (int i = 0; i < qualities.size(); i++) data.qnValueList[i] = qualities.get(i);
+                        return;
+                    }
+                }
+            } catch (IOException | JSONException unavailable) {
+                Logu.d("download-quality", "DASH unavailable, checking progressive streams");
+            }
+        }
+        getVideo(data, true);
+    }
+
+    public static void getVideoForDownload(PlayerData data) throws IOException, JSONException {
+        int requested = data.qn;
+        Exception progressiveFailure = null;
+        if (requested <= DashData.QN_720P || android.os.Build.VERSION.SDK_INT < 18) {
+            try {
+                getExactProgressiveDownload(data, requested);
+                return;
+            } catch (IOException | JSONException error) {
+                if (android.os.Build.VERSION.SDK_INT < 18 || requested <= 0) throw error;
+                progressiveFailure = error;
+            }
+        }
+        data.qn = requested;
+        try {
+            applyDashDownload(data, requestDownloadDash(data), android.os.Build.VERSION.SDK_INT);
+            return;
+        } catch (IOException | JSONException dashFailure) {
+            if (progressiveFailure == null) {
+                try {
+                    getExactProgressiveDownload(data, requested);
+                    return;
+                } catch (JSONException unavailable) {
+                    if (unavailable instanceof PlayApiException && !(dashFailure instanceof PlayApiException))
+                        throw unavailable;
+                    // Preserve a DASH network error so the download list can report a retryable failure.
+                }
+            }
+            if (progressiveFailure instanceof PlayApiException && !(dashFailure instanceof PlayApiException))
+                throw (PlayApiException) progressiveFailure;
+            throw dashFailure;
+        }
+    }
+
+    private static void getExactProgressiveDownload(PlayerData data, int requested) throws IOException, JSONException {
+        data.qn = requested;
+        getVideo(data, true);
+        if (requested > 0 && data.qn != requested) throw new JSONException("所选清晰度暂不可缓存");
+    }
+
+    private static DashData requestDownloadDash(PlayerData data) throws IOException, JSONException {
+        String query = "?avid=" + data.aid + "&cid=" + data.cid + "&qn=120&fnval=144&fnver=0&fourk=1&platform=pc";
+        JSONObject play = requestPlayDataWithFallback("https://api.bilibili.com/x/player/wbi/playurl" + query,
+                "https://api.bilibili.com/x/player/playurl" + query, true);
+        return DashData.fromJson(play.getJSONObject("dash"));
+    }
+
+    static void applyDashDownload(PlayerData data, DashData dash, int sdk) throws JSONException {
+        DashVideoStream video = downloadVideo(dash, data.qn, sdk);
+        DashAudioStream audio = downloadAudio(dash);
+        if (video == null || audio == null) throw new JSONException("所选清晰度暂不可缓存，请选择其他画质");
+        data.videoUrl = firstStreamUrl(video.baseUrl, video.backupUrl);
+        data.audioUrl = firstStreamUrl(audio.baseUrl, audio.backupUrl);
+        setBackupUrls(data, otherStreamUrls(video.baseUrl, video.backupUrl, data.videoUrl));
+        setAudioBackupUrls(data, otherStreamUrls(audio.baseUrl, audio.backupUrl, data.audioUrl));
+        data.danmakuUrl = "https://comment.bilibili.com/" + data.cid + ".xml";
+    }
+
+    private static List<String> otherStreamUrls(String primary, List<String> backups, String selected) {
+        List<String> others = new ArrayList<>();
+        if (primary != null && !primary.isEmpty() && !primary.equals(selected)) others.add(primary);
+        if (backups != null) {
+            for (String url : backups) {
+                if (url != null && !url.equals(selected)) others.add(url);
+            }
+        }
+        return others;
+    }
+
+    private static DashVideoStream downloadVideo(DashData dash, int qn, int sdk) {
+        if (sdk < 18) return null;
+        DashVideoStream hevc = null;
+        for (DashVideoStream stream : dash.videoStreams) {
+            if (stream.id != qn || !hasDownloadUrl(stream.baseUrl, stream.backupUrl)) continue;
+            if (stream.codecid == 7 || stream.codecs.startsWith("avc")) return stream;
+            if (sdk >= 24 && (stream.codecid == 12 || stream.codecs.startsWith("hev") || stream.codecs.startsWith("hvc"))
+                    && hevc == null) hevc = stream;
+        }
+        return hevc;
+    }
+
+    private static DashAudioStream downloadAudio(DashData dash) {
+        DashAudioStream best = null;
+        for (DashAudioStream stream : dash.audioStreams) {
+            if (!stream.codecs.startsWith("mp4a")
+                    && !(stream.codecs.isEmpty() && "audio/mp4".equals(stream.mimeType))) continue;
+            if (hasDownloadUrl(stream.baseUrl, stream.backupUrl)
+                    && (best == null || stream.bandwidth > best.bandwidth)) best = stream;
+        }
+        return best;
+    }
+
+    private static boolean hasDownloadUrl(String primary, List<String> backups) {
+        String url = pickBestUrl(primary, backups);
+        return url != null && (url.startsWith("https://") || url.startsWith("http://"));
+    }
+
     /** Audio downloads do not depend on a video quality list or a playable video representation. */
     public static void getAudioForDownload(PlayerData playerData) throws JSONException, IOException {
         clearAudioDownloadData(playerData);
@@ -138,7 +256,7 @@ public class PlayerApi {
         DashAudioStream audio = dash.getBestCompatibleAudioStream();
         if (audio == null) throw new JSONException("该视频没有可单独缓存的音频流");
         playerData.audioUrl = firstStreamUrl(audio.baseUrl, audio.backupUrl);
-        setAudioBackupUrls(playerData, audio.backupUrl);
+        setAudioBackupUrls(playerData, otherStreamUrls(audio.baseUrl, audio.backupUrl, playerData.audioUrl));
         playerData.dashData = dash;
         playerData.timeStamp = System.currentTimeMillis();
     }
@@ -423,9 +541,12 @@ public class PlayerApi {
             if (hasRequiredPlayData(data, requireDash)) return data;
             throw new JSONException(requireDash ? "兼容接口未返回 DASH 数据" : "兼容接口未返回 durl 数据");
         } catch (IOException error) {
+            if (firstError instanceof PlayApiException) throw (PlayApiException) firstError;
             error.addSuppressed(firstError);
             throw error;
         } catch (JSONException error) {
+            if (firstError instanceof PlayApiException && !(error instanceof PlayApiException))
+                throw (PlayApiException) firstError;
             error.addSuppressed(firstError);
             throw error;
         }
@@ -663,12 +784,21 @@ public class PlayerApi {
         int code = body.optInt("code", 0);
         if (code != 0) {
             String message = body.optString("message", body.optString("msg", "接口返回 " + code));
-            throw new JSONException("：" + message);
+            throw new PlayApiException(code, "：" + message);
         }
         if (!body.has("data") || body.isNull("data")) {
             throw new JSONException("：视频接口没有返回可用数据");
         }
         return body.getJSONObject("data");
+    }
+
+    public static final class PlayApiException extends JSONException {
+        public final int code;
+
+        private PlayApiException(int code, String message) {
+            super(message);
+            this.code = code;
+        }
     }
 
     /**
@@ -745,6 +875,7 @@ public class PlayerApi {
                 intent.putExtra("danmaku", playerData.danmakuUrl);
                 intent.putExtra("danmaku_count", playerData.danmakuCount);
                 intent.putExtra("title", playerData.title);
+                intent.putExtra("cover", playerData.cover);
                 intent.putExtra("content_type", playerData.type);
                 intent.putExtra("clip_segments", playerData.clipSegments);
                 intent.putExtra("pgc_season", playerData.seasonId);
@@ -868,9 +999,10 @@ public class PlayerApi {
             JSONObject subtitle = subtitles.getJSONObject(i);
 
             long id = subtitle.getLong("id");
-            boolean isAI = subtitle.getInt("type") == 1;
+            boolean isAI = subtitle.optInt("type") == 1;
             String lang = subtitle.getString("lan_doc");
-            String subtitle_url = "https:" + subtitle.getString("subtitle_url");
+            String subtitle_url = subtitle.getString("subtitle_url");
+            if (subtitle_url.startsWith("//")) subtitle_url = "https:" + subtitle_url;
 
             SubtitleLink link = new SubtitleLink(id, lang, subtitle_url, isAI);
             links[i] = link;
@@ -887,8 +1019,8 @@ public class PlayerApi {
 
         java.util.List<com.RobinNotBad.BiliClient.model.ViewPoint> viewPoints = new java.util.ArrayList<>();
         
-        if (data.has("view_points")) {
-            JSONArray viewPointsArray = data.getJSONArray("view_points");
+        JSONArray viewPointsArray = data.optJSONArray("view_points");
+        if (viewPointsArray != null) {
             for (int i = 0; i < viewPointsArray.length(); i++) {
                 JSONObject vp = viewPointsArray.getJSONObject(i);
                 String content = vp.optString("content", "");

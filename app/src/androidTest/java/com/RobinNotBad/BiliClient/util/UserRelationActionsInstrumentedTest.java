@@ -30,16 +30,19 @@ import static org.junit.Assert.*;
 
 @RunWith(AndroidJUnit4.class)
 public class UserRelationActionsInstrumentedTest {
+    private static final String COOKIE = "DedeUserID=42; SESSDATA=fixture-session; bili_jct=fixture";
     final Instrumentation ui=InstrumentationRegistry.getInstrumentation();
     final Map<String,Object> saved=new HashMap<>();
     final List<Integer> actions=Collections.synchronizedList(new ArrayList<>());
+    final AtomicInteger specialChanges = new AtomicInteger();
     AtomicReference<OkHttpClient> clients;OkHttpClient original;AccountSwitchActivity host;
     volatile int serverAttribute,postCode;
+    volatile boolean specialFollow;
     UserInfo user;View header;Button follow;
     @Before public void setup()throws Exception {
         SharedPreferences prefs=ui.getTargetContext().getSharedPreferences("default",0);SharedPreferencesUtil.sharedPreferences=prefs;
         for(String k:new String[]{"mid","cookies","csrf","dpi","density","player_ui_round",AccountManager.ACCOUNTS_KEY,AccountManager.LOGGED_OUT_KEY})saved.put(k,prefs.getAll().get(k));
-        prefs.edit().putLong("mid",42).putString("cookies","DedeUserID=42; bili_jct=fixture").putString("csrf","fixture")
+        prefs.edit().putLong("mid",42).putString("cookies",COOKIE).putString("csrf","fixture")
                 .putFloat("dpi",1).putInt("density",-1).putBoolean("player_ui_round",false).putString(AccountManager.ACCOUNTS_KEY,"[]").putBoolean(AccountManager.LOGGED_OUT_KEY,true).commit();
         NetWorkUtil.refreshHeaders();
         Field f=NetWorkUtil.class.getDeclaredField("INSTANCE");f.setAccessible(true);clients=(AtomicReference<OkHttpClient>)f.get(null);original=clients.get();
@@ -48,14 +51,35 @@ public class UserRelationActionsInstrumentedTest {
             try {
                 if(path.endsWith("/x/relation")) {
                     assertEquals("777",chain.request().url().queryParameter("fid"));
-                    assertEquals("DedeUserID=42; bili_jct=fixture",chain.request().header("Cookie"));
+                    assertEquals(COOKIE,chain.request().header("Cookie"));
                     data.put("attribute",serverAttribute);
                 }else if(path.endsWith("/relation/modify")) {
                     Buffer b=new Buffer();chain.request().body().writeTo(b);HttpUrl form=HttpUrl.parse("https://fixture.invalid/?"+b.readUtf8());
                     assertEquals("777",form.queryParameter("fid"));assertEquals("fixture",form.queryParameter("csrf"));
-                    assertEquals("DedeUserID=42; bili_jct=fixture",chain.request().header("Cookie"));
+                    assertEquals(COOKIE,chain.request().header("Cookie"));
                     int action=Integer.parseInt(form.queryParameter("act"));actions.add(action);code=postCode;
                     if(code==0)serverAttribute=action==5?128:action==1?2:0;
+                } else if (path.endsWith("/relation/tag/user")) {
+                    assertEquals(COOKIE, chain.request().header("Cookie"));
+                    assertEquals("777", chain.request().url().queryParameter("fid"));
+                    data.put("7", "音乐");
+                    if (specialFollow) data.put("-10", "特别关注");
+                } else if (path.endsWith("/tags/addUsers") || path.endsWith("/tags/moveUsers")) {
+                    assertEquals(COOKIE, chain.request().header("Cookie"));
+                    Buffer body = new Buffer();
+                    chain.request().body().writeTo(body);
+                    HttpUrl form = HttpUrl.parse("https://fixture.invalid/?" + body.readUtf8());
+                    assertEquals("777", form.queryParameter("fids"));
+                    assertEquals("fixture", form.queryParameter("csrf"));
+                    if (path.endsWith("/tags/addUsers")) {
+                        assertEquals("-10,7", form.queryParameter("tagids"));
+                        specialFollow = true;
+                    } else {
+                        assertEquals("-10", form.queryParameter("beforeTagids"));
+                        assertEquals("0", form.queryParameter("afterTagids"));
+                        specialFollow = false;
+                    }
+                    specialChanges.incrementAndGet();
                 }
                 return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("fixture")
                         .body(ResponseBody.create(MediaType.parse("application/json"),new JSONObject().put("code",code).put("data",data).toString())).build();
@@ -111,6 +135,35 @@ public class UserRelationActionsInstrumentedTest {
         assertEquals(Arrays.asList(1),new ArrayList<>(actions));assertTrue(user.followed);
         ui.runOnMainSync(follow::performClick);awaitConfirm("取消关注");ui.runOnMainSync(()->current().getButton(-1).performClick());
         await(()->!pending()&&!user.followed);assertEquals(Arrays.asList(1,2),new ArrayList<>(actions));
+    }
+    @Test public void followedProfileCanSetAndCancelSpecialFollow() throws Exception {
+        serverAttribute = 2;
+        user.relationAttribute = 2;
+        bindProfile();
+        ui.runOnMainSync(follow::performLongClick);
+        awaitMenu();
+        assertEquals("特别关注", current().getListView().getAdapter().getItem(2));
+        choose(2);
+        awaitConfirm("设为特别关注");
+        ui.runOnMainSync(() -> current().getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+        assertEquals(0, specialChanges.get());
+
+        ui.runOnMainSync(follow::performLongClick);
+        awaitMenu();
+        choose(2);
+        awaitConfirm("设为特别关注");
+        ui.runOnMainSync(() -> current().getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+        await(() -> specialFollow && !pending());
+
+        ui.runOnMainSync(follow::performLongClick);
+        awaitMenu();
+        choose(2);
+        awaitConfirm("取消特别关注");
+        ui.runOnMainSync(() -> current().getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+        await(() -> !specialFollow && !pending());
+        assertEquals(2, specialChanges.get());
+        assertTrue(actions.isEmpty());
+        assertEquals("已关注", follow.getText().toString());
     }
     @Test public void failedBlockAndAccountSwitchDoNotChangeLocalRelationship()throws Exception {
         bindProfile();ui.runOnMainSync(follow::performLongClick);awaitMenu();choose(1);awaitConfirm("拉黑");postCode=22015;

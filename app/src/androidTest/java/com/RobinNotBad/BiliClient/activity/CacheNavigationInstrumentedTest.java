@@ -6,6 +6,8 @@ import android.graphics.*;
 import android.os.SystemClock;
 import android.view.*;
 import android.widget.*;
+import androidx.appcompat.app.AlertDialog;
+import androidx.recyclerview.widget.RecyclerView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import com.RobinNotBad.BiliClient.R;
@@ -18,6 +20,13 @@ import java.io.*;
 import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.Deflater;
+import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 import static org.junit.Assert.*;
 
 /** Injects actual touch events: performClick() would miss the overlaid-empty-view regression. */
@@ -153,18 +162,22 @@ public class CacheNavigationInstrumentedTest {
 
     @Test public void emptyCacheTitleReceivesRealTouchInsteadOfOpeningDownloads()throws Exception{
         openCache();await(()->cache.findViewById(R.id.emptyTip).getVisibility()==View.VISIBLE);
+        ui.runOnMainSync(() -> {
+            assertEquals(View.GONE, cache.findViewById(R.id.cache_search_button).getVisibility());
+            assertFalse(cache.findViewById(R.id.emptyTip).isClickable());
+        });
         Instrumentation.ActivityMonitor menu=ui.addMonitor(MenuActivity.class.getName(),new Instrumentation.ActivityResult(0,null),true);
         Instrumentation.ActivityMonitor downloads=ui.addMonitor(DownloadListActivity.class.getName(),new Instrumentation.ActivityResult(0,null),true);
         try{tap(cache.findViewById(R.id.top));await(()->menu.getHits()+downloads.getHits()>0);assertEquals("empty overlay must leave header reachable",1,menu.getHits());assertEquals(0,downloads.getHits());}
         finally{ui.removeMonitor(menu);ui.removeMonitor(downloads);}
         capture(cache,"cache-empty-navigation.png");
     }
-    @Test public void emptyHintOpensDownloadsAndBackReturnsToReachableMenu()throws Exception{
+    @Test public void emptyCacheHasAReachableDownloadShortcutAndMenu()throws Exception{
         SharedPreferencesUtil.putBoolean("player_ui_round",true);SharedPreferencesUtil.putFloat("dpi",1.5f);
         openCache();await(()->cache.findViewById(R.id.emptyTip).getVisibility()==View.VISIBLE);
         Instrumentation.ActivityMonitor downloads=ui.addMonitor(DownloadListActivity.class.getName(),null,false);
         DownloadListActivity target;
-        try{tap(cache.findViewById(R.id.emptyTip));target=(DownloadListActivity)downloads.waitForActivityWithTimeout(5000);assertNotNull(target);owners.add(target);}
+        try{tap(cache.findViewById(R.id.cache_downloads));target=(DownloadListActivity)downloads.waitForActivityWithTimeout(5000);assertNotNull(target);owners.add(target);}
         finally{ui.removeMonitor(downloads);}
         ui.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);await(target::isFinishing);
         Instrumentation.ActivityMonitor menu=ui.addMonitor(MenuActivity.class.getName(),null,false);
@@ -185,10 +198,261 @@ public class CacheNavigationInstrumentedTest {
     @Test public void nonEmptyCacheStillShowsVideoAndLeavesHeaderReachable()throws Exception{
         File video=new File(directory,"缓存测试视频");assertTrue(video.mkdir());try(FileOutputStream out=new FileOutputStream(new File(video,"video.mp4"))){out.write(1);}
         openCache();ui.runOnMainSync(()->{assertEquals(View.GONE,cache.findViewById(R.id.emptyTip).getVisibility());
-            assertEquals(2,((androidx.recyclerview.widget.RecyclerView)cache.findViewById(R.id.recyclerView)).getAdapter().getItemCount());});
+            assertEquals(1,((androidx.recyclerview.widget.RecyclerView)cache.findViewById(R.id.recyclerView)).getAdapter().getItemCount());});
         Instrumentation.ActivityMonitor menu=ui.addMonitor(MenuActivity.class.getName(),new Instrumentation.ActivityResult(0,null),true);
         try{tap(cache.findViewById(R.id.top));await(()->menu.getHits()==1);}finally{ui.removeMonitor(menu);}
         capture(cache,"cache-nonempty-navigation.png");
+    }
+
+    @Test public void pullingDownRefreshesBothEmptyAndPopulatedCache() throws Exception {
+        SharedPreferencesUtil.putBoolean("player_ui_round", true);
+        SharedPreferencesUtil.putFloat("dpi", 1.5f);
+        openCache();
+        RecyclerView list = cache.findViewById(R.id.recyclerView);
+        View refreshArea = cache.findViewById(R.id.swipeRefreshLayout);
+        await(() -> refreshArea.hasWindowFocus() && refreshArea.isShown());
+        assertEquals(0, list.getAdapter().getItemCount());
+        createMedia(new File(directory, "第一个缓存"));
+        pullDown(refreshArea);
+        await(() -> list.getAdapter().getItemCount() == 1);
+
+        createMedia(new File(directory, "第二个缓存"));
+        pullDown(refreshArea);
+        await(() -> list.getAdapter().getItemCount() == 2);
+    }
+
+    private void pullDown(View area) {
+        Rect bounds = new Rect();
+        ui.runOnMainSync(() -> assertTrue(area.getGlobalVisibleRect(bounds)));
+        long downTime = SystemClock.uptimeMillis();
+        float start = bounds.top + bounds.height() * .08f;
+        float end = bounds.top + bounds.height() * .95f;
+        for (int i = 0; i <= 12; i++) {
+            int action = i == 0 ? MotionEvent.ACTION_DOWN : i == 12 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE;
+            MotionEvent touch = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action,
+                    bounds.exactCenterX(), start + (end - start) * i / 12f, 0);
+            touch.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            try {
+                ui.sendPointerSync(touch);
+            } finally {
+                touch.recycle();
+            }
+            SystemClock.sleep(20);
+        }
+    }
+
+    @Test public void roundCacheSearchFiltersAndClosesFromItsOwnRow() throws Exception {
+        SharedPreferencesUtil.putBoolean("player_ui_round", true);
+        SharedPreferencesUtil.putFloat("dpi", 1.5f);
+        createMedia(new File(directory, "搜索命中"));
+        createMedia(new File(directory, "另一个缓存"));
+        openCache();
+        View search = cache.findViewById(R.id.cache_search_button);
+        View panel = cache.findViewById(R.id.cache_search_panel);
+        EditText field = cache.findViewById(R.id.cache_search_field);
+        TextView status = cache.findViewById(R.id.emptyTip);
+        RecyclerView list = cache.findViewById(R.id.recyclerView);
+        await(() -> search.isShown() && list.getAdapter().getItemCount() == 2);
+        assertNull(cache.findViewById(R.id.top).findViewById(R.id.cache_search_button));
+        int windowHeight = cache.getWindow().getDecorView().getHeight();
+        ui.runOnMainSync(() -> {
+            View clock = cache.findViewById(R.id.timeText);
+            View title = cache.findViewById(R.id.pageName);
+            assertTrue("The cache title should clear the clock", title.getTop() >= clock.getBottom());
+            for (int id : new int[]{R.id.cache_local_video, R.id.cache_downloads}) {
+                TextView shortcut = cache.findViewById(id);
+                assertEquals(1, shortcut.getLineCount());
+                assertEquals(0, shortcut.getLayout().getEllipsisCount(0));
+            }
+        });
+
+        tap(search);
+        await(() -> panel.isShown() && field.hasFocus());
+        ui.runOnMainSync(() -> {
+            field.setText("搜索");
+            field.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        });
+        await(() -> list.getAdapter().getItemCount() == 1);
+        await(() -> cache.getWindow().getDecorView().getHeight() >= windowHeight);
+        capture(cache, "cache-search-expanded.png");
+        ui.runOnMainSync(() -> field.setText("没有匹配项"));
+        await(() -> list.getAdapter().getItemCount() == 0 && status.isShown());
+        assertEquals(context.getString(R.string.cache_search_no_results), status.getText().toString());
+        tap(cache.findViewById(R.id.cache_search_close));
+        await(() -> !panel.isShown() && list.getAdapter().getItemCount() == 2);
+        assertEquals("", field.getText().toString());
+    }
+
+    @Test public void longPressSelectsCacheAndDeletesOnlyCheckedVideos() throws Exception {
+        for (String name : new String[]{"甲", "乙", "丙"}) createMedia(new File(directory, name));
+        openCache();
+        AlertDialog choice = openCacheSelection(cache, 0);
+        ui.runOnMainSync(() -> {
+            assertEquals(3, choice.getListView().getCount());
+            assertTrue(choice.getListView().isItemChecked(0));
+            choice.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
+        });
+        assertEquals(3, directory.listFiles(File::isDirectory).length);
+
+        String[] names = deleteFirstTwo(openCacheSelection(cache, 0));
+        await(() -> {
+            RecyclerView list = cache.findViewById(R.id.recyclerView);
+            return list.getAdapter().getItemCount() == 1;
+        });
+        assertFalse(new File(directory, names[0]).exists());
+        assertFalse(new File(directory, names[1]).exists());
+        assertTrue(new File(directory, names[2]).isDirectory());
+    }
+
+    @Test public void longPressDeletesSelectedPartsAndKeepsUnfinishedDownloads() throws Exception {
+        File collection = new File(directory, "测试分P");
+        assertTrue(collection.mkdir());
+        for (String name : new String[]{"P1", "P2", "P3"}) createMedia(new File(collection, name));
+        File pending = new File(collection, "P4");
+        createMedia(pending);
+        assertTrue(new File(pending, ".DOWNLOADING").createNewFile());
+
+        openCache();
+        AlertDialog choice = openCacheSelection(cache, 0);
+        ui.runOnMainSync(() -> choice.getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+        await(() -> !((androidx.swiperefreshlayout.widget.SwipeRefreshLayout)
+                cache.findViewById(R.id.swipeRefreshLayout)).isRefreshing() && !choice.isShowing());
+        assertTrue(new File(collection, "P1").isDirectory());
+        assertTrue(pending.isDirectory());
+
+        Instrumentation.ActivityMonitor monitor = ui.addMonitor(LocalPageChooseActivity.class.getName(), null, false);
+        Activity parts;
+        try {
+            RecyclerView list = cache.findViewById(R.id.recyclerView);
+            await(() -> list.findViewHolderForAdapterPosition(0) != null);
+            ui.runOnMainSync(() -> assertTrue(list.findViewHolderForAdapterPosition(0).itemView.performClick()));
+            parts = monitor.waitForActivityWithTimeout(5000);
+            assertNotNull(parts);
+            owners.add(parts);
+        } finally {
+            ui.removeMonitor(monitor);
+        }
+        String[] names = deleteFirstTwo(openCacheSelection(parts, 0));
+        RecyclerView list = parts.findViewById(R.id.recyclerView);
+        await(() -> list.getAdapter().getItemCount() == 1);
+        assertFalse(new File(collection, names[0]).exists());
+        assertFalse(new File(collection, names[1]).exists());
+        assertTrue(new File(collection, names[2]).isDirectory());
+        assertTrue(new File(pending, ".DOWNLOADING").isFile());
+    }
+
+    private void createMedia(File folder) throws IOException {
+        assertTrue(folder.mkdir());
+        try (FileOutputStream media = new FileOutputStream(new File(folder, "video.mp4"))) {
+            media.write(1);
+        }
+    }
+
+    @Test public void updatingCachedDanmakuUsesLegacyChatIdAndKeepsOldXmlOnFailure() throws Exception {
+        File video = new File(directory, "旧缓存");
+        createMedia(video);
+        File xml = new File(video, "danmaku.xml");
+        String original = "<i><chatid>123456</chatid><d p=\"0,1,25,1,0,0,0,0\">旧弹幕</d></i>";
+        String updated = original.replace("旧弹幕", "新弹幕");
+        try (FileOutputStream output = new FileOutputStream(xml)) {
+            output.write(original.getBytes("UTF-8"));
+        }
+        byte[] compressed = deflate(updated.getBytes("UTF-8"));
+        AtomicInteger requests = new AtomicInteger();
+        java.lang.reflect.Field clientField = NetWorkUtil.class.getDeclaredField("INSTANCE");
+        clientField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        AtomicReference<OkHttpClient> clients = (AtomicReference<OkHttpClient>) clientField.get(null);
+        OkHttpClient previous = clients.get();
+        clients.set(new OkHttpClient.Builder().addInterceptor(chain -> {
+            byte[] body = new byte[0];
+            int code = 404;
+            if ("/123456.xml".equals(chain.request().url().encodedPath())) {
+                assertEquals("comment.bilibili.com", chain.request().url().host());
+                code = 200;
+                body = requests.getAndIncrement() == 0 ? new byte[]{'<', 'i', '>'} : compressed;
+            }
+            return new Response.Builder().request(chain.request()).code(code)
+                    .protocol(Protocol.HTTP_1_1).message("fixture")
+                    .body(ResponseBody.create(null, body)).build();
+        }).build());
+        try {
+            openCache();
+            selectCacheAction(openCacheActions(cache, 0), 0, R.string.cache_update_danmaku);
+            await(() -> requests.get() == 1 && cache.findViewById(R.id.swipeRefreshLayout).isEnabled());
+            assertEquals(original, FileUtil.readString(xml));
+            selectCacheAction(openCacheActions(cache, 0), 0, R.string.cache_update_danmaku);
+            await(() -> requests.get() == 2 && updated.equals(FileUtil.readString(xml)));
+            assertEquals(1, new File(video, "video.mp4").length());
+        } finally {
+            clients.set(previous);
+        }
+    }
+
+    private static byte[] deflate(byte[] xml) {
+        Deflater compressor = new Deflater(6, true);
+        try {
+            compressor.setInput(xml);
+            compressor.finish();
+            byte[] result = new byte[xml.length + 100];
+            return Arrays.copyOf(result, compressor.deflate(result));
+        } finally {
+            compressor.end();
+        }
+    }
+
+    private AlertDialog openCacheActions(Activity owner, int position) throws Exception {
+        RecyclerView list = owner.findViewById(R.id.recyclerView);
+        await(() -> list.findViewHolderForAdapterPosition(position) != null
+                && owner.findViewById(R.id.swipeRefreshLayout).isEnabled());
+        ui.runOnMainSync(() -> assertTrue(list.findViewHolderForAdapterPosition(position).itemView.performLongClick()));
+        java.lang.reflect.Field field = owner.getClass().getDeclaredField("cacheActions");
+        field.setAccessible(true);
+        AlertDialog dialog = (AlertDialog) field.get(owner);
+        assertNotNull(dialog);
+        assertTrue(dialog.isShowing());
+        return dialog;
+    }
+
+    private void selectCacheAction(AlertDialog menu, int index, int label) {
+        ui.runOnMainSync(() -> {
+            ListView options = menu.getListView();
+            assertEquals(context.getString(label), options.getItemAtPosition(index));
+            assertTrue(options.performItemClick(options.getChildAt(index), index, options.getItemIdAtPosition(index)));
+        });
+    }
+
+    private AlertDialog openCacheSelection(Activity owner, int position) throws Exception {
+        if (owner instanceof LocalListActivity) {
+            selectCacheAction(openCacheActions(owner, position), 1, R.string.cache_select_to_delete);
+        } else {
+            RecyclerView list = owner.findViewById(R.id.recyclerView);
+            await(() -> list.findViewHolderForAdapterPosition(position) != null);
+            ui.runOnMainSync(() -> assertTrue(list.findViewHolderForAdapterPosition(position).itemView.performLongClick()));
+        }
+        java.lang.reflect.Field field = owner.getClass().getDeclaredField("deleteDialog");
+        field.setAccessible(true);
+        AlertDialog dialog = (AlertDialog) field.get(owner);
+        assertNotNull(dialog);
+        assertTrue(dialog.isShowing());
+        return dialog;
+    }
+
+    private String[] deleteFirstTwo(AlertDialog choice) {
+        String[] names = new String[3];
+        ui.runOnMainSync(() -> {
+            ListView rows = choice.getListView();
+            assertEquals(3, rows.getCount());
+            assertTrue(rows.isItemChecked(0));
+            for (int i = 0; i < names.length; i++) names[i] = rows.getItemAtPosition(i).toString();
+            rows.performItemClick(rows.getChildAt(1), 1, rows.getItemIdAtPosition(1));
+            assertTrue(rows.isItemChecked(1));
+            assertFalse(rows.isItemChecked(2));
+            assertEquals(context.getString(R.string.favorite_remove_selected, 2),
+                    choice.getButton(AlertDialog.BUTTON_POSITIVE).getText().toString());
+            choice.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        });
+        return names;
     }
     @Test public void storageEntryHasVisibleIconAndStillOpensStorage()throws Exception{
         SettingMainActivity settings=launch(SettingMainActivity.class);await(()->settings.findViewById(R.id.storageSetting)!=null);
