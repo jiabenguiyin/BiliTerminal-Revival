@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="reply_report">举报</string>
+    <string name="reply_report_setting">举报神力</string>
+    <string name="reply_report_setting_desc">在评论和回复下方显示举报按钮</string>
+    <string name="reply_report_setting_disabled">举报神力已关闭</string>
     <string name="reply_report_cancel">取消</string>
     <string name="reply_report_description">举报此条评论</string>
     <string name="reply_report_choose_reason">选择举报原因</string>

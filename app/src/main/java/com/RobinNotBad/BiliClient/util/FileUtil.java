@@ -149,7 +149,11 @@ public class FileUtil {
     }
 
     public static File getPicturePath() {
-        return new File(SharedPreferencesUtil.getString("save_path_pictures", Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES) + "/哔哩终端/"));
+        return new File(SharedPreferencesUtil.getString("save_path_pictures", getDefaultPicturePath().getAbsolutePath()));
+    }
+
+    public static File getDefaultPicturePath() {
+        return new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "哔哩终端");
     }
 
     public static File getDownloadPath() {

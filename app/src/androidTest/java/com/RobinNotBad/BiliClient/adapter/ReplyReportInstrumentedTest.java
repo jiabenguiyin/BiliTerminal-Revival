@@ -5,14 +5,17 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.SystemClock;
 import android.view.View;
+import android.widget.CompoundButton;
 import android.widget.FrameLayout;
 import android.widget.RadioGroup;
 
 import androidx.appcompat.app.AlertDialog;
+import androidx.recyclerview.widget.RecyclerView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
 import com.RobinNotBad.BiliClient.R;
+import com.RobinNotBad.BiliClient.activity.settings.SettingRepliesActivity;
 import com.RobinNotBad.BiliClient.activity.settings.TestActivity;
 import com.RobinNotBad.BiliClient.event.SnackEvent;
 import com.RobinNotBad.BiliClient.model.Reply;
@@ -99,6 +102,7 @@ public class ReplyReportInstrumentedTest {
                 "DedeUserID=42; SESSDATA=fixture-session; bili_jct=cookie-csrf");
         SharedPreferencesUtil.putString("csrf", "fallback-csrf");
         SharedPreferencesUtil.putBoolean(SharedPreferencesUtil.SNACKBAR_ENABLE, true);
+        SharedPreferencesUtil.getSharedPreferences().edit().remove(SharedPreferencesUtil.REPLY_REPORT_ENABLED).commit();
         EventBus.getDefault().register(this);
         launch();
     }
@@ -117,7 +121,8 @@ public class ReplyReportInstrumentedTest {
         if (oldSnack != null) EventBus.getDefault().postSticky(oldSnack);
         SharedPreferences.Editor editor = SharedPreferencesUtil.getSharedPreferences().edit();
         for (String key : new String[]{SharedPreferencesUtil.mid, SharedPreferencesUtil.cookies, "csrf",
-                SharedPreferencesUtil.SNACKBAR_ENABLE, "dpi", "density", "player_ui_round"}) {
+                SharedPreferencesUtil.SNACKBAR_ENABLE, SharedPreferencesUtil.REPLY_REPORT_ENABLED,
+                "dpi", "density", "player_ui_round"}) {
             Object value = oldPrefs.get(key);
             if (value == null) editor.remove(key);
             else if (value instanceof Long) editor.putLong(key, (Long) value);
@@ -159,6 +164,47 @@ public class ReplyReportInstrumentedTest {
     }
 
     private int MsgUtilDp(int dp){return Math.round(dp*host.getResources().getDisplayMetrics().density);}
+
+    @Test public void reportSettingDefaultsOnAndHidesBothRowsWhenDisabled() throws Exception {
+        Reply root = fixture(8106, 0);
+        ReplyAdapter adapter = adapter(root, 1, true);
+        adapter.replyList.add(fixture(8107, root.rpid));
+        ReplyReportDialog pending = openButton(adapter, 0);
+        ui.runOnMainSync(() -> {
+            choose(pending, 1);
+            pending.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        });
+
+        SettingRepliesActivity settings = (SettingRepliesActivity) ui.startActivitySync(
+                new Intent(ui.getTargetContext(), SettingRepliesActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            RecyclerView list = settings.findViewById(R.id.recyclerView);
+            int last = list.getAdapter().getItemCount() - 1;
+            ui.runOnMainSync(() -> list.scrollToPosition(last));
+            await(() -> list.findViewHolderForAdapterPosition(last) != null);
+            ui.runOnMainSync(() -> {
+                CompoundButton toggle = list.findViewHolderForAdapterPosition(last).itemView.findViewById(R.id.setting_switch);
+                assertEquals("举报神力", toggle.getText().toString());
+                assertTrue(toggle.isChecked());
+                toggle.performClick();
+                assertFalse(SharedPreferencesUtil.getBoolean(SharedPreferencesUtil.REPLY_REPORT_ENABLED, true));
+                pending.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+                for (int position : new int[]{0, 2}) {
+                    ReplyAdapter.ReplyHolder holder = row(adapter, position);
+                    assertEquals(View.GONE, holder.reportBtn.getVisibility());
+                    assertFalse(holder.reportBtn.performClick());
+                    toggle.performClick();
+                    adapter.onBindViewHolder(holder, position);
+                    assertEquals(View.VISIBLE, holder.reportBtn.getVisibility());
+                    toggle.performClick();
+                }
+            });
+            ready(adapter);
+            assertTrue(posts.isEmpty());
+        } finally {
+            ui.runOnMainSync(settings::finish);
+        }
+    }
 
     @Test public void visibleButtonOpensAndBothCancelStagesNeverPost() throws Exception {
         ReplyAdapter adapter = adapter(fixture(8101, 0), 1, false);

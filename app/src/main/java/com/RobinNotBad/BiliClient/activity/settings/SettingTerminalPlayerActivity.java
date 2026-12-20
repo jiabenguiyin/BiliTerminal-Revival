@@ -52,6 +52,9 @@ public class SettingTerminalPlayerActivity extends RefreshListActivity {
                         "false"));
                 add(new SettingSection("switch", "听视频模式", "player_audio_only",
                         getString(R.string.desc_audio_only), "false"));
+                add(new SettingSection("switch", getString(R.string.player_listen_on_detail),
+                        SharedPreferencesUtil.PLAYER_LISTEN_ON_DETAIL,
+                        getString(R.string.player_listen_on_detail_desc), "false"));
                 add(new SettingSection("switch", "视频可缩放", "player_scale",
                         getString(R.string.desc_scale), "true"));
                 add(new SettingSection("switch", "左右滑动调节进度", SharedPreferencesUtil.PLAYER_SWIPE_SEEK,

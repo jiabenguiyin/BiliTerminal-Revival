@@ -1,5 +1,12 @@
 # Third-Party Code References
 
+## mp4parser
+
+The offline cache uses `com.googlecode.mp4parser:isoparser:1.1.22` by Sebastian Annies
+and contributors to combine local audio and video tracks. The project is available
+at https://github.com/sannies/mp4parser under the Apache License 2.0
+(https://www.apache.org/licenses/LICENSE-2.0).
+
 ## Re-BiliTerminal
 
 - Project: https://github.com/cyq114514/Re-BiliTerminal

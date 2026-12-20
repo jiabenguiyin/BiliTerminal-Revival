@@ -1,6 +1,9 @@
 package com.RobinNotBad.BiliClient.activity.player;
 
 import android.app.Instrumentation;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Rect;
 import android.graphics.Bitmap;
@@ -8,10 +11,13 @@ import android.graphics.Canvas;
 import android.os.Build;
 import android.media.AudioManager;
 import android.os.SystemClock;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewConfiguration;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.ImageButton;
 import android.widget.TextView;
 import android.widget.RelativeLayout;
@@ -23,6 +29,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
 import com.RobinNotBad.BiliClient.R;
+import com.RobinNotBad.BiliClient.ui.ClipboardVideoLinkPrompt;
 import com.RobinNotBad.BiliClient.util.SharedPreferencesUtil;
 
 import org.junit.After;
@@ -36,6 +43,7 @@ import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -67,6 +75,7 @@ public class PlayerGestureInstrumentedTest {
         preference("player_autolandscape", false);
         preference("player_subtitle_autoshow", false);
         preference(SharedPreferencesUtil.PLAYER_SCREEN_LOCK, true);
+        preference("back_disable", false);
         preference("player_ui_round", false);
         preference("player_double_tap_mode", 0);
         media = new File(instrumentation.getTargetContext().getCacheDir(), "gesture-test.mp4");
@@ -128,6 +137,63 @@ public class PlayerGestureInstrumentedTest {
             else SharedPreferencesUtil.putInt(entry.getKey(), (Integer) entry.getValue());
         }
         if (media != null) media.delete();
+    }
+
+    @Test public void clipboardPromptCanBeShownAndDismissedInThePlayer() {
+        ClipboardManager clipboard = (ClipboardManager) player.getSystemService(Context.CLIPBOARD_SERVICE);
+        try {
+            instrumentation.runOnMainSync(() -> {
+                clipboard.setPrimaryClip(ClipData.newPlainText("Bilibili",
+                        "https://www.bilibili.com/video/BV1g5pqeBEXP/"));
+                ClipboardVideoLinkPrompt.showIfPresent(player);
+            });
+            long deadline = SystemClock.uptimeMillis() + 5000L;
+            boolean dismissed = false;
+            while (!dismissed && SystemClock.uptimeMillis() < deadline) {
+                instrumentation.waitForIdleSync();
+                AccessibilityNodeInfo root = instrumentation.getUiAutomation().getRootInActiveWindow();
+                if (root != null) {
+                    List<AccessibilityNodeInfo> actions = root.findAccessibilityNodeInfosByText("取消");
+                    for (AccessibilityNodeInfo action : actions) {
+                        if (action.isClickable()) dismissed |= action.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                        action.recycle();
+                    }
+                    root.recycle();
+                }
+                if (!dismissed) SystemClock.sleep(60);
+            }
+            assertTrue("The clipboard prompt should offer a working Cancel action in the player", dismissed);
+            instrumentation.waitForIdleSync();
+            assertFalse(player.isFinishing());
+        } finally {
+            instrumentation.runOnMainSync(() -> clipboard.setPrimaryClip(ClipData.newPlainText("", "")));
+        }
+    }
+
+    @Test public void localTopbarRangeIgnoresTheClockAndAcceptsTheTitle() {
+        preference(SharedPreferencesUtil.TOPBAR_BACK_DISABLED, false);
+        preference(SharedPreferencesUtil.TOPBAR_BACK_FULL_WIDTH, false);
+        instrumentation.runOnMainSync(() -> invoke("showcon"));
+        tapControl(player.findViewById(R.id.clock_layout));
+        instrumentation.waitForIdleSync();
+        assertFalse(player.isFinishing());
+
+        instrumentation.runOnMainSync(() -> {
+            TextView title = player.findViewById(R.id.text_title);
+            int[] offset = new int[2];
+            title.getLocationInWindow(offset);
+            float x = offset[0] + title.getCompoundPaddingLeft() + title.getLayout().getLineWidth(0) / 2f;
+            float y = offset[1] + title.getHeight() / 2f;
+            long now = SystemClock.uptimeMillis();
+            MotionEvent press = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0);
+            player.dispatchTouchEvent(press);
+            press.recycle();
+            MotionEvent release = MotionEvent.obtain(now, now + 30, MotionEvent.ACTION_UP, x, y, 0);
+            player.dispatchTouchEvent(release);
+            release.recycle();
+        });
+        instrumentation.waitForIdleSync();
+        assertTrue(player.isFinishing());
     }
 
     @Test public void singleTapIsOptInAndTracksControlVisibility() {
@@ -509,6 +575,69 @@ public class PlayerGestureInstrumentedTest {
 
     @Test public void lockedSurfaceTapsToggleOnlyLockIcon() {
         assertLockedSurfaceTapBehavior(true);
+    }
+
+    @Test public void backWithTheLockIconHiddenUnlocksAndTheNextBackExits() {
+        instrumentation.runOnMainSync(() -> invoke("setScreenLocked", boolean.class, true));
+        tap();
+        View lock = player.findViewById(R.id.screen_lock_btn);
+        assertEquals(View.GONE, lock.getVisibility());
+
+        instrumentation.runOnMainSync(() -> {
+            Object decoder = field("ijkPlayer");
+            sendBack(false);
+            assertFalse((Boolean) field("screenLocked"));
+            assertFalse(player.isFinishing());
+            assertSame(decoder, field("ijkPlayer"));
+            assertFalse((Boolean) field("isPlaying"));
+            assertEquals(View.VISIBLE, player.findViewById(R.id.top).getVisibility());
+            assertEquals(View.VISIBLE, lock.getVisibility());
+
+            sendBack(false);
+            assertTrue(player.isFinishing());
+        });
+    }
+
+    @Test public void longBackUnlocksWithoutExitingOnKeyRelease() {
+        instrumentation.runOnMainSync(() -> {
+            invoke("setScreenLocked", boolean.class, true);
+            sendBack(true);
+            assertFalse((Boolean) field("screenLocked"));
+            assertFalse(player.isFinishing());
+        });
+    }
+
+    @Test public void backDisabledStillIgnoresReturnWhileLocked() {
+        SharedPreferencesUtil.putBoolean("back_disable", true);
+        instrumentation.runOnMainSync(() -> {
+            invoke("setScreenLocked", boolean.class, true);
+            sendBack(false);
+            sendBack(true);
+            assertTrue((Boolean) field("screenLocked"));
+            assertFalse(player.isFinishing());
+        });
+    }
+
+    @Test public void disablingTopbarBackKeepsVideoOpenUntilSystemBack() {
+        preference(SharedPreferencesUtil.TOPBAR_BACK_DISABLED, true);
+        instrumentation.runOnMainSync(() -> {
+            invoke("showcon");
+            assertTrue(player.findViewById(R.id.top).performClick());
+            assertFalse(player.isFinishing());
+            sendBack(false);
+            assertTrue(player.isFinishing());
+        });
+    }
+
+    private void sendBack(boolean longPress) {
+        long down = SystemClock.uptimeMillis();
+        player.dispatchKeyEvent(new KeyEvent(down, down, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0));
+        if (longPress) {
+            player.dispatchKeyEvent(new KeyEvent(down, down + 600, KeyEvent.ACTION_DOWN,
+                    KeyEvent.KEYCODE_BACK, 1, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, KeyEvent.FLAG_LONG_PRESS));
+        }
+        player.dispatchKeyEvent(new KeyEvent(down, down + (longPress ? 700 : 30),
+                KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0));
     }
 
     @Test public void lockedSurfaceTapsToggleWithScalingDisabled() {

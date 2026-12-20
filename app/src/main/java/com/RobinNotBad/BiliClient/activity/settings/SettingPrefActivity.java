@@ -44,6 +44,9 @@ public class SettingPrefActivity extends RefreshListActivity {
                         new String[]{"自动判断", "强制兼容", "强制高性能"}));
                 add(new SettingSection("switch", "新动态数量检查", SharedPreferencesUtil.DYNAMIC_UPDATE_CHECK_ENABLE,
                         getString(R.string.desc_dynamic_update_check_enable), "true"));
+                add(new SettingSection("switch", getString(R.string.dynamic_up_list_enable),
+                        SharedPreferencesUtil.DYNAMIC_UP_LIST_ENABLE,
+                        getString(R.string.dynamic_up_list_enable_desc), "true"));
                 add(new SettingSection("switch", "消息数量检查", SharedPreferencesUtil.MESSAGE_UPDATE_CHECK_ENABLE,
                         getString(R.string.desc_message_update_check_enable), "true"));
                 add(new SettingSection("switch", getString(R.string.message_menu_arrow_dot), SharedPreferencesUtil.MESSAGE_MENU_ARROW_DOT_ENABLE,
@@ -57,6 +60,11 @@ public class SettingPrefActivity extends RefreshListActivity {
                 add(new SettingSection("title", "优化", "", "", ""));
                 add(new SettingSection("switch", "禁用返回键", "back_disable", getString(R.string.desc_back_disable),
                         "false"));
+                add(new SettingSection("switch", getString(R.string.topbar_back_disabled),
+                        SharedPreferencesUtil.TOPBAR_BACK_DISABLED, getString(R.string.topbar_back_disabled_desc), "false"));
+                add(new SettingSection("choose", getString(R.string.topbar_back_range),
+                        SharedPreferencesUtil.TOPBAR_BACK_FULL_WIDTH, getString(R.string.topbar_back_range_desc),
+                        "true", new String[]{getString(R.string.topbar_back_range_full), getString(R.string.topbar_back_range_local)}));
                 add(new SettingSection("switch", "主页防误滑退出", SharedPreferencesUtil.HOME_SWIPE_DISMISS_DISABLE,
                         "开启后，推荐、热门、动态等主页不会被系统滑动手势直接关闭；详情页仍可滑动返回。重进主页后生效。", "true"));
                 add(new SettingSection("switch", "禁止视频在相册中显示", "save_ban_gallery", getString(R.string.desc_ban_gallery),

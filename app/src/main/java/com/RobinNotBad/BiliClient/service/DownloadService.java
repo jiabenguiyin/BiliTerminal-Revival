@@ -9,28 +9,34 @@ import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
+import android.net.ConnectivityManager;
+import android.net.NetworkInfo;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 
+import androidx.annotation.MainThread;
 import androidx.core.app.NotificationCompat;
 
 import com.RobinNotBad.BiliClient.BiliTerminal;
 import com.RobinNotBad.BiliClient.R;
-import com.RobinNotBad.BiliClient.activity.base.InstanceActivity;
 import com.RobinNotBad.BiliClient.activity.video.local.DownloadListActivity;
-import com.RobinNotBad.BiliClient.activity.video.local.LocalListActivity;
 import com.RobinNotBad.BiliClient.api.PlayerApi;
 import com.RobinNotBad.BiliClient.helper.sql.DownloadSqlHelper;
 import com.RobinNotBad.BiliClient.model.DownloadSection;
 import com.RobinNotBad.BiliClient.model.PlayerData;
 import com.RobinNotBad.BiliClient.model.SubtitleLink;
 import com.RobinNotBad.BiliClient.util.CenterThreadPool;
+import com.RobinNotBad.BiliClient.util.CachedVideoMuxer;
 import com.RobinNotBad.BiliClient.util.GlideUtil;
 import com.RobinNotBad.BiliClient.util.FileUtil;
 import com.RobinNotBad.BiliClient.util.Logu;
 import com.RobinNotBad.BiliClient.util.MsgUtil;
 import com.RobinNotBad.BiliClient.util.NetWorkUtil;
+import com.RobinNotBad.BiliClient.util.RequestCancellation;
 import com.RobinNotBad.BiliClient.util.VideoStorageUtil;
 
 import org.json.JSONException;
@@ -40,15 +46,25 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.Inflater;
 
+import okhttp3.HttpUrl;
 import okhttp3.Response;
 
 public class DownloadService extends Service {
+    private static final Handler CACHE_UI = new Handler(Looper.getMainLooper());
+    private static final Set<Runnable> CACHE_COMPLETION_LISTENERS = new HashSet<>();
+
     public static volatile boolean started;
     public static volatile int exitCode;
     public static volatile float percent = -1;
@@ -57,7 +73,8 @@ public class DownloadService extends Service {
     private static long firstDown = -1;
     private static volatile boolean pauseRequested;
     private static volatile long deleteRequestedId = -1;
-    private volatile boolean workerRunning;
+    private static volatile boolean workerRunning;
+    private static volatile RequestCancellation transferRequest;
 
     final String NOTIFICATION_CHANNEL_ID = "biliterminal_download";
     final int FOREGROUND_ID = 1027;
@@ -75,9 +92,16 @@ public class DownloadService extends Service {
     private static final int ERR_JSON = -2;
     private static final int ERR_FILE = -3;
     private static final int ERR_DATABASE = -4;
+    private static final int ERR_MERGE = -5;
     private static final int ERR_UNKNOWN = -7;
     private static final int EXIT_PAUSED = 1;
     private static final int EXIT_DELETED = 2;
+    private static final int RECONNECT = 3;
+    private static final int RESTART_TRANSFER = 4;
+    private static final long[] RECONNECT_DELAYS_MS = {1500L, 3000L, 6000L};
+    private static final long NETWORK_WAIT_MS = 120000L;
+    private static final Pattern PARTIAL_RANGE = Pattern.compile("bytes (\\d+)-(\\d+)/(\\d+)");
+    private static final Pattern UNSATISFIED_RANGE = Pattern.compile("bytes \\*/(\\d+)");
 
     public DownloadService() {
     }
@@ -151,7 +175,9 @@ public class DownloadService extends Service {
 
         CenterThreadPool.run(() -> {
             boolean failed = false;
+            boolean anySubtitlesSkipped = false;
             int completed = 0;
+            int mergeFailures = 0;
             try {
             resetInterruptedDownloads();
             while (!failed && started) {
@@ -162,110 +188,45 @@ public class DownloadService extends Service {
                 section = section_tmp;
                 failureDetail = null;
 
-                // 获取视频链接
-                String url_video, url_danmaku, url_audio;
-                try {
-                    PlayerData data = section.toPlayerData();
-
-                    // 如果是仅音频下载，使用DASH格式获取音频流
-                    if (section.isAudioOnly()) {
-                        // Queued/retried downloads must use a fresh URL; the address
-                        // saved when the task was created may already have expired.
-                        PlayerApi.getAudioForDownload(data);
-                        url_audio = data.audioUrl;
-                        url_video = null; // 仅音频模式不需要视频
-                    } else {
-                        PlayerApi.getVideo(data, true);
-                        url_video = data.videoUrl;
-                        url_audio = null;
-                    }
-                    url_danmaku = data.danmakuUrl;
-                } catch (JSONException e) {
-                    failed = true;
-                    exitCode = ERR_JSON;
-                    failureDetail = "下载链接获取失败，请稍后重试";
-                    setFailure(section.id, failureDetail);
-                    refreshDownloadList();
-                    continue;
-                } catch (IOException e) {
-                    failed = true;
-                    exitCode = ERR_NETWORK;
-                    failureDetail = "获取下载链接时网络连接失败";
-                    setFailure(section.id, failureDetail);
-                    continue;
-                }
-
-                if (!started) {
-                    failed = true;
-                    exitCode = getStoppedExitCode();
-                    break;
-                }
-
                 try {
                     setState(section.id, "downloading");
-                    percent = 0;
+                    toastState("检查缓存进度");
                     refreshDownloadList();
+                    VideoStorageUtil.Node existing = section.getStoragePath(this, false);
+                    PendingMux pending = PendingMux.read(this, section, existing);
+                    PlayerData data = section.toPlayerData();
+                    int result = NORMAL;
+                    if (pending == null) {
+                        toastState("获取下载链接");
+                        result = withReconnect(() -> resolveDownload(section_tmp, data));
+                        if (result != NORMAL) {
+                            failed = true;
+                            exitCode = result;
+                            continue;
+                        }
+                    }
 
                     VideoStorageUtil.Node fileSign = null;
 
-                    int result;
-                    VideoStorageUtil.Node path = section.getStoragePath(this, true);
+                    VideoStorageUtil.Node path = existing != null ? existing : section.getStoragePath(this, true);
                     if (path == null) {
                         failed = true;
                         exitCode = ERR_FILE;
                         continue;
                     }
 
-                    switch (section.type) {
+                    boolean subtitlesSkipped = false;
+                    if (pending != null) {
+                        fileSign = path.find(".DOWNLOADING");
+                        subtitlesSkipped = pending.subtitlesSkipped;
+                        Logu.d("download", "从本地音视频轨继续合并");
+                        result = mergeTracks(path, pending);
+                    } else switch (section.type) {
                         case "video_single":
-                            fileSign = path.getOrCreateFile(".DOWNLOADING", "application/octet-stream");
-
-                            toastState("下载封面");
-                            result = downFile(section.url_cover, path.getOrCreateFile("cover.png", "image/png"));
-                            if (result != NORMAL) {
-                                // Cover art is optional metadata. A transient
-                                // cover-host failure must not block the video.
-                                Logu.d("下载封面失败，继续下载视频");
-                            }
-
-                            if (!section.isAudioOnly()) {
-                                toastState("下载字幕");
-                                result = downSubtitles(section.aid, section.cid, path);
-                                if (result != NORMAL) {
-                                    failed = true;
-                                    exitCode = result;
-                                    continue;
-                                }
-
-                                toastState("下载弹幕");
-                                result = downDanmaku(url_danmaku,
-                                        path.getOrCreateFile("danmaku.xml", "text/xml"));
-                                if (result != NORMAL) {
-                                    failed = true;
-                                    exitCode = result;
-                                    continue;
-                                }
-                            }
-
-                            if (section.isAudioOnly()) {
-                                toastState("下载音频");
-                                result = downFile(url_audio,
-                                        path.getOrCreateFile("audio.m4a", "audio/mp4"));
-                            } else {
-                                toastState("下载视频");
-                                result = downFile(url_video,
-                                        path.getOrCreateFile("video.mp4", "video/mp4"));
-                            }
-                            if (result != NORMAL) {
-                                failed = true;
-                                exitCode = result;
-                                continue;
-                            }
-                            break;
-
                         case "video_multi":
-                            VideoStorageUtil.Node parent = VideoStorageUtil.taskDirectory(
-                                    this, section.storageMode, section.storageRef, section.title, null, true);
+                            boolean multi = "video_multi".equals(section.type);
+                            VideoStorageUtil.Node parent = multi ? VideoStorageUtil.taskDirectory(
+                                    this, section.storageMode, section.storageRef, section.title, null, true) : path;
                             fileSign = path.getOrCreateFile(".DOWNLOADING", "application/octet-stream");
 
                             toastState("下载封面");
@@ -279,17 +240,17 @@ public class DownloadService extends Service {
 
                             if (!section.isAudioOnly()) {
                                 toastState("下载字幕");
-                                result = downSubtitles(section.aid, section.cid, path);
-                                if (result != NORMAL) {
+                                subtitlesSkipped = !downSubtitles(section_tmp.aid, section_tmp.cid, path);
+                                if (!started) {
                                     failed = true;
-                                    exitCode = result;
+                                    exitCode = getStoppedExitCode();
                                     continue;
                                 }
 
                                 toastState("下载弹幕");
-                                result = downDanmaku(url_danmaku,
-                                        path.getOrCreateFile("danmaku.xml", "text/xml"));
-                                if (result != NORMAL) {
+                                result = withReconnect(() -> downDanmaku(data.danmakuUrl,
+                                        path.getOrCreateFile("danmaku.xml", "text/xml")));
+                                if (result != NORMAL && (section.episodeId<=0||result==EXIT_PAUSED||result==EXIT_DELETED)) {
                                     failed = true;
                                     exitCode = result;
                                     continue;
@@ -298,28 +259,48 @@ public class DownloadService extends Service {
 
                             if (section.isAudioOnly()) {
                                 toastState("下载音频");
-                                result = downFile(url_audio,
+                                result = downFile(data.audioUrl, data.audioBackupUrls,
                                         path.getOrCreateFile("audio.m4a", "audio/mp4"));
                             } else {
                                 toastState("下载视频");
-                                result = downFile(url_video,
-                                        path.getOrCreateFile("video.mp4", "video/mp4"));
-                            }
-                            if (result != NORMAL) {
-                                failed = true;
-                                exitCode = result;
-                                continue;
+                                result = downloadVideo(data, path, subtitlesSkipped);
                             }
                             break;
                     }
 
+                    if (result == ERR_MERGE && started) {
+                        setFailure(section.id, failureText());
+                        mergeFailures++;
+                        section = null;
+                        refreshDownloadList();
+                        continue;
+                    }
+                    if (result != NORMAL) {
+                        failed = true;
+                        exitCode = result;
+                        continue;
+                    }
+                    if (!started) {
+                        failed = true;
+                        exitCode = getStoppedExitCode();
+                        continue;
+                    }
                     com.RobinNotBad.BiliClient.player.CachedCollectionMetadata.writeCompleted(this, section, path);
-                    notifyCompletion("下载成功：\n" + section.name_short, (int) section.id);
-
-                    if (fileSign != null) fileSign.deleteRecursive();
+                    if (fileSign != null && !fileSign.deleteRecursive()) {
+                        failed = true;
+                        exitCode = ERR_FILE;
+                        failureDetail = "缓存已写入，但无法更新完成状态，请检查存储权限后重试";
+                        continue;
+                    }
+                    if (pending != null || !section.isAudioOnly() && data.audioUrl != null && !data.audioUrl.isEmpty()) {
+                        cleanMergedTracks(path);
+                    }
                     deleteSection(section.id);
                     completed++;
-                    refreshLocalList();
+                    anySubtitlesSkipped |= subtitlesSkipped;
+                    notifyCacheCompleted();
+                    notifyCompletion((subtitlesSkipped ? "视频已缓存，字幕未完整保存\n" : "下载成功：\n")
+                            + section.name_short, (int) section.id);
                     section = null;
                 } catch (IOException e) {
                     failed = true;
@@ -334,9 +315,10 @@ public class DownloadService extends Service {
                                 deletedFolder = section.getStoragePath(this, false);
                             } catch (IOException ignored) {
                             }
-                            section = null;
                             deleteSection(deletedId);
                             if (deletedFolder != null) deletedFolder.deleteRecursive();
+                            // Keep the task active until both the queue and storage are clean.
+                            section = null;
                         } else if (exitCode == EXIT_PAUSED)
                             setState(section.id, "none");
                         else
@@ -363,6 +345,11 @@ public class DownloadService extends Service {
             if (!failed) {
                 exitCode = NORMAL;
                 exitMessage = completed > 0 ? "全部下载完成" : "没有等待下载的任务，请在下载列表查看失败原因";
+                if (anySubtitlesSkipped) exitMessage = "下载完成，部分字幕未能保存";
+                if (mergeFailures > 0) {
+                    exitCode = ERR_MERGE;
+                    exitMessage = mergeFailures + " 个视频合并失败，已保留音视频轨，可在下载列表重试";
+                }
             } else
                 switch (exitCode) {
                     case ERR_NETWORK:
@@ -395,7 +382,7 @@ public class DownloadService extends Service {
             notifyExit(exitMessage);
             section = null;
             workerRunning = false;
-            stopSelf();
+            stopSelf(startId);
         });
 
         return Service.START_STICKY;
@@ -411,13 +398,13 @@ public class DownloadService extends Service {
         }
 
         deleteSection(section.id);
-        refreshLocalList();
+        notifyCacheCompleted();
     }
 
     private void toastState(String newState) {
+        percent = -1;
         state = newState;
         failureDetail = null;
-        percent = 0;
         if (toastTimer != null)
             toastTimer.cancel();
     }
@@ -436,16 +423,101 @@ public class DownloadService extends Service {
         return code;
     }
 
+    private interface DownloadAttempt {
+        int run() throws IOException;
+    }
+
+    private int withReconnect(DownloadAttempt attempt) throws IOException {
+        String phase = state;
+        try {
+            for (int retries = 0; started; retries++) {
+                int result = attempt.run();
+                if (!started) return getStoppedExitCode();
+                if (result == NORMAL) failureDetail = null;
+                if (result != RECONNECT) return result;
+                if (retries == RECONNECT_DELAYS_MS.length) {
+                    failureDetail += "，自动重连未成功";
+                    return ERR_NETWORK;
+                }
+                state = "网络中断，正在重连（" + (retries + 1) + "/" + RECONNECT_DELAYS_MS.length + "）";
+                if (!waitForNetwork(RECONNECT_DELAYS_MS[retries])) {
+                    if (!started) return getStoppedExitCode();
+                    failureDetail = "等待网络恢复超时，已保留进度";
+                    return ERR_NETWORK;
+                }
+                state = phase;
+            }
+            return getStoppedExitCode();
+        } finally {
+            state = phase;
+        }
+    }
+
+    private boolean waitForNetwork(long delayMs) {
+        long now = SystemClock.elapsedRealtime();
+        long retryAt = now + delayMs;
+        long deadline = now + NETWORK_WAIT_MS;
+        while (started && now < deadline) {
+            if (now >= retryAt && isNetworkConnected()) return true;
+            SystemClock.sleep(250);
+            now = SystemClock.elapsedRealtime();
+        }
+        return false;
+    }
+
+    private boolean isNetworkConnected() {
+        try {
+            ConnectivityManager manager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (manager == null) return true;
+            NetworkInfo active = manager.getActiveNetworkInfo();
+            return active != null && active.isConnected();
+        } catch (SecurityException ignored) {
+            return true;
+        }
+    }
+
+    private int resolveDownload(DownloadSection task, PlayerData data) {
+        try {
+            data.qn = task.qn;
+            if (task.episodeId > 0) {
+                verifyDownloadAccount(task);
+                com.RobinNotBad.BiliClient.api.BangumiDownloadApi.resolve(data);
+                if (data.qn != task.qn)
+                    throw new JSONException("所选缓存画质暂不可用，请删除该任务后重新选择可用画质");
+                verifyDownloadAccount(task);
+            } else if (task.isAudioOnly()) {
+                PlayerApi.getAudioForDownload(data);
+            } else {
+                PlayerApi.getVideoForDownload(data);
+            }
+            return NORMAL;
+        } catch (JSONException error) {
+            failureDetail = downloadLinkFailure(error);
+            return ERR_JSON;
+        } catch (IOException error) {
+            return transferFailure(RECONNECT, "网络连接中断");
+        }
+    }
+
+    private static void verifyDownloadAccount(DownloadSection task) throws JSONException {
+        if (task.accountMid > 0 && task.accountMid !=
+                com.RobinNotBad.BiliClient.util.SharedPreferencesUtil.getLong("mid", 0)) {
+            throw new JSONException("该番剧缓存任务属于其他账号，请切回原账号后重试");
+        }
+    }
+
     private void startNotifyProgress() {
         notifyTimer = new Timer();
         notifyTimer.schedule(new TimerTask() {
             @Override
             public void run() {
-                if (section == null || notifyTimer == null)
+                DownloadSection active = section;
+                if (active == null || notifyTimer == null)
                     return;
 
-                statusBuilder.setContentText(state + "：" + section.name_short);
-                statusBuilder.setProgress(100, (int) (percent * 100), false);
+                statusBuilder.setContentText(state + "：" + active.name_short);
+                float progress = percent;
+                statusBuilder.setProgress(100, Math.max(0, (int) (progress * 100)), progress < 0);
                 notifyManager.notify(FOREGROUND_ID, statusBuilder.build());
             }
         }, 500, 500);
@@ -490,114 +562,332 @@ public class DownloadService extends Service {
         }
     }
 
-    private void refreshLocalList() {
-        InstanceActivity instance = BiliTerminal.getInstanceActivityOnTop();
-        if (instance instanceof LocalListActivity && !instance.isDestroyed())
-            ((LocalListActivity) (instance)).refresh();
+    @MainThread
+    public static void addCacheCompletionListener(Runnable listener) {
+        CACHE_COMPLETION_LISTENERS.add(listener);
     }
 
-    private int downSubtitles(long aid, long cid, VideoStorageUtil.Node folder) {
-        try {
-            SubtitleLink[] subtitleLinks = PlayerApi.getSubtitleLinks(aid, cid);
-            if (subtitleLinks.length == 0) return NORMAL;
+    @MainThread
+    public static void removeCacheCompletionListener(Runnable listener) {
+        CACHE_COMPLETION_LISTENERS.remove(listener);
+    }
 
-            VideoStorageUtil.Node subtitleFolder = folder.getOrCreateDirectory("subtitles");
-            for (SubtitleLink subtitleLink : subtitleLinks) {
-                if (subtitleLink.id != -1) {
-                    VideoStorageUtil.Node subtitleFile = subtitleFolder.getOrCreateFile(
-                            FileUtil.stringToFile(subtitleLink.lang) + ".json", "application/json");
-                    int result = downFile(subtitleLink.url, subtitleFile);
-                    if (result != NORMAL) return result;
+    private void notifyCacheCompleted() {
+        CACHE_UI.post(() -> {
+            for (Runnable listener : new ArrayList<>(CACHE_COMPLETION_LISTENERS)) listener.run();
+        });
+    }
+
+    /** Subtitle failures are local to each track. The caller handles pause and delete separately. */
+    private boolean downSubtitles(long aid, long cid, VideoStorageUtil.Node folder) {
+        RequestCancellation request = new RequestCancellation();
+        transferRequest = request;
+        try {
+            if (!started) return false;
+            SubtitleLink[] links = PlayerApi.getSubtitleLinks(aid, cid, request);
+            VideoStorageUtil.Node directory = folder.find("subtitles");
+            Set<String> saved = new HashSet<>();
+            boolean complete = true;
+            for (SubtitleLink link : links) {
+                if (!started) return false;
+                if (link.id == -1) continue;
+                try {
+                    String base = FileUtil.stringToFile(link.lang);
+                    String name = base + ".json";
+                    for (int index = 2; saved.contains(name); index++) name = base + "-" + index + ".json";
+                    if (directory != null && PlayerApi.hasUsableSubtitle(this, directory.find(name))) {
+                        saved.add(name);
+                        continue;
+                    }
+                    byte[] bytes = PlayerApi.getSubtitleForDownload(link.url, request);
+                    if (!started) return false;
+                    if (directory == null) directory = folder.getOrCreateDirectory("subtitles");
+                    VideoStorageUtil.Node file = directory.getOrCreateFile(name, "application/json");
+                    try (OutputStream output = file.openOutput(false)) {
+                        output.write(bytes);
+                    } catch (IOException | RuntimeException error) {
+                        file.deleteRecursive();
+                        throw error;
+                    }
+                    saved.add(name);
+                } catch (IOException | JSONException | RuntimeException error) {
+                    if (!started) return false;
+                    complete = false;
+                    Logu.w("download", "跳过不可用的字幕轨：" + error.getClass().getSimpleName());
                 }
             }
-        } catch (IOException e) {
-            return ERR_NETWORK;
-        } catch (JSONException e) {
-            return ERR_JSON;
+            return complete;
+        } catch (IOException | JSONException | RuntimeException error) {
+            if (started) Logu.w("download", "跳过不可用的字幕列表：" + error.getClass().getSimpleName());
+            return false;
+        } finally {
+            transferRequest = null;
         }
-        return NORMAL;
+    }
+
+    private String downloadLinkFailure(JSONException error) {
+        if (error instanceof PlayerApi.PlayApiException) {
+            int code = ((PlayerApi.PlayApiException) error).code;
+            if (code == -101) return "获取下载链接需要登录 B 站（-101）";
+            return "获取下载链接失败，B 站返回代码 " + code + "，请确认该分 P 可以播放";
+        }
+        String message = error.getMessage();
+        if (message != null && (section.episodeId > 0 || message.startsWith("所选清晰度"))) return message;
+        return "B 站未返回可用的下载链接，请确认该分 P 可以播放或重新选择画质";
+    }
+
+    private int downloadVideo(PlayerData data, VideoStorageUtil.Node folder, boolean subtitlesSkipped) throws IOException {
+        String videoUrl = data.videoUrl;
+        String audioUrl = data.audioUrl;
+        if (audioUrl == null || audioUrl.isEmpty() || Build.VERSION.SDK_INT < 18) {
+            return downFile(videoUrl, data.videoBackupUrls, folder.getOrCreateFile("video.mp4", "video/mp4"));
+        }
+        VideoStorageUtil.Node video = downloadTrack(folder, videoUrl, "video");
+        int result = downFile(videoUrl, data.videoBackupUrls, video);
+        if (result != NORMAL) return result;
+        toastState("下载音轨");
+        VideoStorageUtil.Node audio = downloadTrack(folder, audioUrl, "audio");
+        result = downFile(audioUrl, data.audioBackupUrls, audio);
+        if (result != NORMAL) return result;
+        PendingMux pending = new PendingMux(video, audio, subtitlesSkipped);
+        pending.save(section, folder);
+        return mergeTracks(folder, pending);
+    }
+
+    private int mergeTracks(VideoStorageUtil.Node folder, PendingMux pending) {
+        long began = SystemClock.elapsedRealtime();
+        toastState("准备合并音视频");
+        try {
+            boolean saved = CachedVideoMuxer.merge(this, folder, pending.video, pending.audio, () -> !started,
+                    new CachedVideoMuxer.Progress() {
+                        @Override public void onStage(String stage) {
+                            if (!started) return;
+                            Logu.d("download", "mux stage=" + stage + " elapsed_ms=" + (SystemClock.elapsedRealtime() - began));
+                            toastState(stage);
+                        }
+                        @Override public void onProgress(float value) {
+                            if (started) percent = value;
+                        }
+                    });
+            if (!saved || !started) return getStoppedExitCode();
+            return NORMAL;
+        } catch (IOException | SecurityException error) {
+            if (!started) return getStoppedExitCode();
+            return transferFailure(ERR_MERGE, error instanceof CacheMuxService.StalledException
+                    ? "合并长时间无进展，已保留音视频轨" : "已保留音视频轨，请检查存储空间及权限后重试");
+        } finally {
+            Logu.d("download", "mux end stage=" + state + " progress=" + percent + " stopped=" + !started
+                    + " elapsed_ms=" + (SystemClock.elapsedRealtime() - began));
+        }
+    }
+
+    private static void cleanMergedTracks(VideoStorageUtil.Node folder) {
+        for (VideoStorageUtil.Node child : folder.listChildren()) {
+            String name = child.getName();
+            if (name != null && name.startsWith(".cache-dash-") && child.isFile()) child.deleteRecursive();
+        }
+    }
+
+    private static VideoStorageUtil.Node downloadTrack(VideoStorageUtil.Node folder, String url, String kind)
+            throws IOException {
+        String path = android.net.Uri.parse(url).getPath();
+        String stream = Integer.toHexString(path == null ? url.hashCode() : path.hashCode());
+        return folder.getOrCreateFile(".cache-dash-" + kind + "-" + stream + ".m4s", "application/octet-stream");
+    }
+
+    private static final class TransferProgress {
+        final boolean allowRangeRestart;
+        long total = -1;
+        long written = -1;
+        String etag;
+        boolean rangeRestarted;
+        boolean restartPending;
+
+        TransferProgress(boolean allowRangeRestart) {
+            this.allowRangeRestart = allowRangeRestart;
+        }
     }
 
     private int downFile(String url, VideoStorageUtil.Node file) throws IOException {
-        long existingSize = file.isFile() ? file.length() : 0L;
-        ArrayList<String> headers = new ArrayList<>(NetWorkUtil.webHeaders);
-        if (existingSize > 0L) {
-            headers.add("Range");
-            headers.add("bytes=" + existingSize + "-");
-        }
+        return transferFile(url, Collections.emptyList(), file, new TransferProgress(false));
+    }
 
-        Response response;
+    private int downFile(String url, List<String> backups, VideoStorageUtil.Node file) throws IOException {
+        TransferProgress progress = new TransferProgress(true);
+        return withReconnect(() -> transferFile(url, backups, file, progress));
+    }
+
+    private int transferFile(String url, List<String> backups, VideoStorageUtil.Node file,
+                             TransferProgress progress) {
+        RequestCancellation request = new RequestCancellation();
+        transferRequest = request;
         try {
-            response = NetWorkUtil.getDownload(url, headers);
-        } catch (IOException e) {
-            return transferFailure(ERR_NETWORK, "网络连接中断");
-        }
-
-        try (Response closeableResponse = response) {
-            if (response.code() == 416 && existingSize > 0L) {
-                String contentRange = response.header("Content-Range", "");
-                int slash = contentRange.lastIndexOf('/');
-                if (slash >= 0) {
-                    try {
-                        if (Long.parseLong(contentRange.substring(slash + 1)) == existingSize) return NORMAL;
-                    } catch (NumberFormatException ignored) {
-                    }
+            while (started) {
+                long existingSize = progress.restartPending ? 0L : file.length();
+                if (progress.written >= 0 && progress.written != existingSize) {
+                    return transferFailure(ERR_FILE, "已保存文件大小发生变化，已保留文件");
                 }
-                return transferFailure(ERR_NETWORK, "续传范围被拒绝（HTTP 416），已保留进度");
+                ArrayList<String> headers = new ArrayList<>(NetWorkUtil.webHeaders);
+                Collections.addAll(headers, "Accept-Encoding", "identity");
+                if (existingSize > 0L) {
+                    Collections.addAll(headers, "Range", "bytes=" + existingSize + "-");
+                    if (progress.etag != null) Collections.addAll(headers, "If-Range", progress.etag);
+                }
+                try (Response response = openDownload(url, backups, headers, request)) {
+                    if (!started) return getStoppedExitCode();
+                    int result = writeTransfer(response, file, existingSize, progress);
+                    if (result != RESTART_TRANSFER) return result;
+                } catch (IOException error) {
+                    return started ? transferFailure(RECONNECT, "网络连接中断，已保留进度") : getStoppedExitCode();
+                }
+                // This range was rejected. Keep the old file until the new response delivers data.
+                progress.rangeRestarted = true;
+                progress.restartPending = true;
+                progress.total = -1;
+                progress.written = -1;
+                progress.etag = null;
+                percent = -1;
             }
-            if (!response.isSuccessful()) return transferFailure(ERR_NETWORK, "服务器返回 HTTP " + response.code());
-            if (response.body() == null) return transferFailure(ERR_NETWORK, "服务器未返回文件内容");
-            String contentType = response.header("Content-Type", "").toLowerCase(Locale.ROOT);
-            if (contentType.contains("text/html")) return transferFailure(ERR_NETWORK, "服务器返回了网页，未获取到文件");
+            return getStoppedExitCode();
+        } finally {
+            transferRequest = null;
+        }
+    }
 
-            boolean append = existingSize > 0L;
-            if (append) {
-                // Never overwrite a partial file when a proxy/server ignores Range.
-                // Keeping the partial file lets the next manual retry try again.
-                if (response.code() != 206) {
-                    Logu.d("下载续传", "服务器未返回206，保留已有进度：" + response.code());
-                    return transferFailure(ERR_NETWORK, "服务器不支持本次续传（HTTP " + response.code() + "），已保留进度");
-                }
-                String contentRange = response.header("Content-Range", "");
-                if (!contentRange.startsWith("bytes " + existingSize + "-")) {
-                    Logu.d("下载续传", "Content-Range不匹配，保留已有进度：" + contentRange);
+    private int writeTransfer(Response response, VideoStorageUtil.Node file, long existingSize,
+                              TransferProgress progress) {
+        String range = response.header("Content-Range", "");
+        String etag = response.header("ETag");
+        boolean changedTag = progress.etag != null && etag != null && !progress.etag.equals(etag);
+        if (response.code() == 416 && existingSize > 0L) {
+            Matcher unsatisfied = UNSATISFIED_RANGE.matcher(range);
+            if (!changedTag && unsatisfied.matches() && Long.toString(existingSize).equals(unsatisfied.group(1))
+                    && (progress.total < 0L || progress.total == existingSize)) {
+                percent = 1f;
+                return NORMAL;
+            }
+            if (progress.allowRangeRestart && !progress.rangeRestarted && response.header("Retry-After") == null) {
+                return RESTART_TRANSFER;
+            }
+            return transferFailure(ERR_NETWORK, "续传范围被拒绝（HTTP 416），已保留进度");
+        }
+        if (!response.isSuccessful()) {
+            return transferFailure(canRetryHttp(response) ? RECONNECT : ERR_NETWORK,
+                    "服务器返回 HTTP " + response.code());
+        }
+        if (response.body() == null) return transferFailure(RECONNECT, "服务器未返回文件内容");
+        String contentType = response.header("Content-Type", "").toLowerCase(Locale.ROOT);
+        if (contentType.startsWith("text/") || contentType.startsWith("application/json"))
+            return transferFailure(ERR_NETWORK, "服务器返回了错误信息，未获取到文件");
+
+        long responseSize = response.body().contentLength();
+        long totalSize = responseSize;
+        long responseEnd = responseSize;
+        boolean append = existingSize > 0;
+        if (response.code() == 206) {
+            Matcher partial = PARTIAL_RANGE.matcher(range);
+            if (!partial.matches())
+                return transferFailure(ERR_NETWORK, "续传范围不匹配，已保留进度");
+            try {
+                long start = Long.parseLong(partial.group(1));
+                long end = Long.parseLong(partial.group(2));
+                totalSize = Long.parseLong(partial.group(3));
+                if (start != existingSize || end < start || end >= totalSize
+                        || (responseSize >= 0 && responseSize != end - start + 1)) {
                     return transferFailure(ERR_NETWORK, "续传范围不匹配，已保留进度");
                 }
+                responseEnd = end + 1;
+            } catch (NumberFormatException error) {
+                return transferFailure(ERR_NETWORK, "续传范围不匹配，已保留进度");
             }
-
-            long responseSize = response.body().contentLength();
-            long expectedSize = responseSize >= 0L ? existingSize + responseSize : -1L;
-            long completeSize = existingSize;
-
-            OutputStream outputStream;
-            try {
-                outputStream = file.openOutput(append);
-            } catch (IOException e) {
-                Logu.e("下载文件", e.toString());
-                return transferFailure(ERR_FILE, "无法写入文件，请检查存储空间和授权");
-            }
-
-            try (InputStream inputStream = response.body().byteStream();
-                 OutputStream closeableOutput = outputStream) {
-                int len;
-                byte[] bytes = new byte[1024 * 10];
-                while ((len = inputStream.read(bytes)) != -1 && started) {
-                    closeableOutput.write(bytes, 0, len);
-                    completeSize += len;
-                    if (expectedSize > 0L) percent = 1.0f * completeSize / expectedSize;
-                }
-                closeableOutput.flush();
-            } catch (IOException e) {
-                // A failed transfer must remain resumable. Do not fall back to a
-                // full request here, otherwise a weak network discards progress.
-                Logu.d("下载续传", "传输中断，保留已有文件：" + e);
-                return transferFailure(ERR_NETWORK, "传输中断，已保留进度");
-            }
-            if (!started) return getStoppedExitCode();
-            if (completeSize == 0 || expectedSize >= 0L && completeSize != expectedSize)
-                return transferFailure(ERR_NETWORK, "文件未下载完整，已保留进度");
-            return NORMAL;
+        } else if (append) {
+            // A full response must never erase or be appended to the user's partial file.
+            return transferFailure(ERR_NETWORK, "服务器不支持本次续传（HTTP " + response.code() + "），已保留进度");
         }
+        if ((progress.total >= 0 && totalSize != progress.total) || changedTag) {
+            return transferFailure(ERR_NETWORK, "下载文件已变化，已保留进度");
+        }
+        int count;
+        InputStream input = response.body().byteStream();
+        byte[] buffer = new byte[1024 * 10];
+        if (existingSize > 0 && totalSize > 0) percent = (float) existingSize / totalSize;
+        try {
+            count = input.read(buffer);
+        } catch (IOException error) {
+            return interruptedTransfer();
+        }
+        if (!started) return getStoppedExitCode();
+        if (count <= 0) return transferFailure(RECONNECT, "文件未下载完整，已保留进度");
+        if (responseEnd >= 0 && count > responseEnd - existingSize)
+            return transferFailure(ERR_NETWORK, "收到超出续传范围的数据，已保留进度");
+
+        if (etag != null && etag.startsWith("\"")) progress.etag = etag;
+        progress.total = totalSize;
+        progress.written = existingSize;
+
+        try (OutputStream output = file.openOutput(append)) {
+            progress.restartPending = false;
+            while (started && count >= 0) {
+                if (responseEnd >= 0 && count > responseEnd - progress.written)
+                    return transferFailure(ERR_NETWORK, "收到超出续传范围的数据，已保留进度");
+                output.write(buffer, 0, count);
+                progress.written += count;
+                if (totalSize > 0) percent = (float) progress.written / totalSize;
+                try {
+                    count = input.read(buffer);
+                } catch (IOException error) {
+                    return interruptedTransfer();
+                }
+            }
+            output.flush();
+        } catch (IOException | SecurityException error) {
+            return transferFailure(ERR_FILE, "无法写入文件，请检查存储空间和授权");
+        }
+        if (!started) return getStoppedExitCode();
+        if (progress.written == 0 || (totalSize >= 0 && progress.written != totalSize))
+            return transferFailure(RECONNECT, "文件未下载完整，已保留进度");
+        percent = 1f;
+        return NORMAL;
+    }
+
+    private int interruptedTransfer() {
+        return started ? transferFailure(RECONNECT, "传输中断，已保留进度") : getStoppedExitCode();
+    }
+
+    private static boolean canRetryHttp(Response response) {
+        if (response.header("Retry-After") != null) return false;
+        return response.code() == 408 || canSwitchDownloadSource(response.code());
+    }
+
+    private static boolean canSwitchDownloadSource(int code) {
+        return code >= 500 && code < 600 && code != 501 && code != 505 && code != 511;
+    }
+
+    private Response openDownload(String primary, List<String> backups, ArrayList<String> headers,
+                                  RequestCancellation cancellation) throws IOException {
+        List<String> urls = new ArrayList<>(3);
+        if (primary != null && HttpUrl.parse(primary) != null) urls.add(primary);
+        for (String backup : backups) {
+            if (urls.size() == 3) break;
+            if (backup != null && HttpUrl.parse(backup) != null && !urls.contains(backup)) urls.add(backup);
+        }
+        for (int index = 0; index < urls.size() && started; index++) {
+            boolean last = index + 1 == urls.size();
+            Response response;
+            try {
+                response = NetWorkUtil.getCancellable(urls.get(index), headers, cancellation);
+            } catch (IOException error) {
+                if (last || !started) throw error;
+                continue;
+            }
+            // Try only addresses for this representation already supplied by the playback API.
+            // Preserve explicit denials and rate limits, and never restart a partially written transfer.
+            int code = response.code();
+            if (last || !started || !canSwitchDownloadSource(code)
+                    || response.header("Retry-After") != null) return response;
+            response.close();
+        }
+        throw new IOException("没有可用的下载地址");
     }
 
     private int getStoppedExitCode() {
@@ -606,31 +896,39 @@ public class DownloadService extends Service {
         return ERR_UNKNOWN;
     }
 
-    private int downDanmaku(String danmaku, VideoStorageUtil.Node danmakuFile) throws IOException {
-        Response response;
+    private int downDanmaku(String danmaku, VideoStorageUtil.Node danmakuFile) {
+        RequestCancellation request = new RequestCancellation();
+        transferRequest = request;
         try {
-            response = NetWorkUtil.get(danmaku);
-        } catch (IOException e) {
-            return ERR_NETWORK;
-        }
-        try (Response closeable = response) {
-            if (!response.isSuccessful() || response.body() == null) return ERR_NETWORK;
-            byte[] bytes = decompress(response.body().bytes());
+            if (!started) return getStoppedExitCode();
+            byte[] bytes;
+            try (Response response = NetWorkUtil.getCancellable(danmaku, NetWorkUtil.webHeaders, request)) {
+                if (!response.isSuccessful())
+                    return transferFailure(canRetryHttp(response) ? RECONNECT : ERR_NETWORK,
+                            "服务器返回 HTTP " + response.code());
+                if (response.body() == null) return transferFailure(RECONNECT, "服务器未返回弹幕内容");
+                bytes = decompress(response.body().bytes());
+            } catch (IOException error) {
+                return started ? transferFailure(RECONNECT, "网络连接中断") : getStoppedExitCode();
+            }
+            if (!started) return getStoppedExitCode();
             try (OutputStream output = danmakuFile.openOutput(false)) {
                 output.write(bytes);
                 output.flush();
             } catch (IOException e) {
                 return ERR_FILE;
             }
+            return NORMAL;
+        } finally {
+            transferRequest = null;
         }
-        return NORMAL;
     }
 
     @Override
     public void onDestroy() {
         Logu.d("结束");
 
-        started = false;
+        cancelTransfer();
         percent = -1;
         state = null;
 
@@ -828,20 +1126,20 @@ public class DownloadService extends Service {
 
     /**
      * Prepare a failed task for a user-requested retry. Keep the video/audio
-     * payload so downFile() can resume, but discard metadata that may be
-     * truncated from the previous attempt.
+     * payload and usable subtitle tracks. Each subtitle is checked independently
+     * so an interrupted language cannot erase other cached languages.
      */
     public static void retry(long id) {
         CenterThreadPool.run(() -> {
+            if (isCurrent(id)) return;
             DownloadSection retrySection = findById(id);
             if (retrySection == null) return;
             try {
                 VideoStorageUtil.Node folder = retrySection.getStoragePath(BiliTerminal.context, false);
-                if (folder != null) {
+                if (folder != null && !retrySection.interruptedBySubtitles()
+                        && PendingMux.read(BiliTerminal.context, retrySection, folder) == null) {
                     deleteChild(folder, "cover.png");
                     deleteChild(folder, "danmaku.xml");
-                    VideoStorageUtil.Node subtitles = folder.find("subtitles");
-                    if (subtitles != null) subtitles.deleteRecursive();
                 }
             } catch (IOException ignored) {
             }
@@ -888,23 +1186,34 @@ public class DownloadService extends Service {
         }
     }
 
+    // Reuse a matching task only on an explicit download request. Opening the list
+    // or starting another video must not restart failed transfers on a metered link.
+    private static boolean handleExistingDownload(SQLiteDatabase db, long aid, long cid, int qn, String downloadType) {
+        DownloadSection existing;
+        try (Cursor cursor = db.rawQuery("select * from download where aid=? and cid=? limit 1",
+                new String[]{String.valueOf(aid), String.valueOf(cid)})) {
+            if (!cursor.moveToFirst()) return false;
+            existing = new DownloadSection(cursor);
+        }
+        if (existing.interruptedBySubtitles() && existing.episodeId <= 0
+                && "video".equals(downloadType) && existing.qn == qn) {
+            retry(existing.id);
+            MsgUtil.showMsg("已继续原缓存任务");
+        } else {
+            MsgUtil.showMsg("该视频已在下载队列中");
+        }
+        return true;
+    }
+
     public static void startDownload(String title, long aid, long cid, String cover, int qn, String downloadType,
                                      String audioUrl) {
         CenterThreadPool.run(() -> {
             SQLiteDatabase database = null;
-            Cursor cursor = null;
             try {
                 DownloadSqlHelper helper = new DownloadSqlHelper(BiliTerminal.context);
                 database = helper.getWritableDatabase();
 
-                cursor = database.rawQuery("select * from download where aid=? and cid=?",
-                        new String[]{String.valueOf(aid), String.valueOf(cid)});
-                if (cursor != null && cursor.getCount() > 0) {
-                    MsgUtil.showMsg("该视频已在下载队列中");
-                    return;
-                }
-                if (cursor != null)
-                    cursor.close();
+                if (handleExistingDownload(database, aid, cid, qn, downloadType)) return;
 
                 String storageMode = VideoStorageUtil.getCurrentMode();
                 String storageRef = VideoStorageUtil.getCurrentReference();
@@ -924,8 +1233,6 @@ public class DownloadService extends Service {
             } catch (Exception e) {
                 MsgUtil.err(e);
             } finally {
-                if (cursor != null)
-                    cursor.close();
                 if (database != null)
                     database.close();
             }
@@ -936,19 +1243,11 @@ public class DownloadService extends Service {
                                      String downloadType, String audioUrl) {
         CenterThreadPool.run(() -> {
             SQLiteDatabase database = null;
-            Cursor cursor = null;
             try {
                 DownloadSqlHelper helper = new DownloadSqlHelper(BiliTerminal.context);
                 database = helper.getWritableDatabase();
 
-                cursor = database.rawQuery("select * from download where aid=? and cid=?",
-                        new String[]{String.valueOf(aid), String.valueOf(cid)});
-                if (cursor != null && cursor.getCount() > 0) {
-                    MsgUtil.showMsg("该视频已在下载队列中");
-                    return;
-                }
-                if (cursor != null)
-                    cursor.close();
+                if (handleExistingDownload(database, aid, cid, qn, downloadType)) return;
 
                 String storageMode = VideoStorageUtil.getCurrentMode();
                 String storageRef = VideoStorageUtil.getCurrentReference();
@@ -968,16 +1267,38 @@ public class DownloadService extends Service {
             } catch (Exception e) {
                 MsgUtil.err(e);
             } finally {
-                if (cursor != null)
-                    cursor.close();
                 if (database != null)
                     database.close();
             }
         });
     }
 
-    public static void start(long first) {
-        if (started)
+    public static boolean queueBangumi(PlayerData data,String parent,String child,String cover)throws IOException {
+        if(data.type!=PlayerData.TYPE_BANGUMI||data.episodeId<=0||data.aid<=0||data.cid<=0||data.qn<=0)
+            throw new IOException("番剧缓存信息不完整");
+        if(data.mid!=com.RobinNotBad.BiliClient.util.SharedPreferencesUtil.getLong("mid",0))
+            throw new IOException("账号已变化，请重新选择剧集");
+        try(DownloadSqlHelper helper=new DownloadSqlHelper(BiliTerminal.context);
+            SQLiteDatabase db=helper.getWritableDatabase()){
+            db.beginTransaction();
+            try {
+                try(Cursor exists=db.rawQuery("select id from download where aid=? and cid=?",
+                        new String[]{String.valueOf(data.aid),String.valueOf(data.cid)})){
+                    if(exists.moveToFirst()){db.setTransactionSuccessful();return false;}
+                }
+                String mode=VideoStorageUtil.getCurrentMode(),ref=VideoStorageUtil.getCurrentReference();
+                VideoStorageUtil.taskDirectory(BiliTerminal.context,mode,ref,parent,child,true)
+                        .getOrCreateFile(".DOWNLOADING","application/octet-stream");
+                db.execSQL("insert into download(type,state,aid,cid,qn,title,child,cover,download_type,audio_url,storage_mode,storage_ref,episode_id,season_id,season_type,account_mid) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        new Object[]{"video_multi","none",data.aid,data.cid,data.qn,parent,child,GlideUtil.url(cover),
+                                "video","",mode,ref,data.episodeId,data.seasonId,data.seasonType,data.mid});
+                db.setTransactionSuccessful();return true;
+            }finally{db.endTransaction();}
+        }
+    }
+
+    public static synchronized void start(long first) {
+        if (started || workerRunning)
             return;
         started = true;
         Logu.d("start");
@@ -991,24 +1312,35 @@ public class DownloadService extends Service {
     }
 
     public static boolean isCurrent(long id) {
-        return started && section != null && section.id == id;
+        DownloadSection active = section;
+        return workerRunning && active != null && active.id == id;
     }
 
-    public static void pause() {
+    public static synchronized void pause() {
         if (!started)
             return;
         pauseRequested = true;
         exitCode = EXIT_PAUSED;
-        started = false;
+        cancelTransfer();
+        percent = -1;
+        state = "正在暂停";
     }
 
-    public static void stopForDelete(long id) {
+    public static synchronized void stopForDelete(long id) {
         if (!isCurrent(id))
             return;
         deleteRequestedId = id;
         pauseRequested = false;
         exitCode = EXIT_DELETED;
+        cancelTransfer();
+        percent = -1;
+        state = "正在删除";
+    }
+
+    private static void cancelTransfer() {
         started = false;
+        RequestCancellation active = transferRequest;
+        if (active != null) active.cancel();
     }
 
 }

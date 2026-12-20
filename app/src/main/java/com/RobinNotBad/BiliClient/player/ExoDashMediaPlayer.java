@@ -60,6 +60,7 @@ public final class ExoDashMediaPlayer extends AbstractMediaPlayer implements Uni
     private boolean prepared;
     private boolean released;
     private boolean buffering;
+    private boolean videoTrackEnabled = true;
     private float playbackSpeed = 1.0f;
     private int videoWidth;
     private int videoHeight;
@@ -98,6 +99,7 @@ public final class ExoDashMediaPlayer extends AbstractMediaPlayer implements Uni
     private SimpleExoPlayer ensurePlayer() {
         if (player == null) {
             player = new SimpleExoPlayer.Builder(context).build();
+            applyVideoTrackSelection(player);
             player.addListener(new Player.Listener() {
                 @Override
                 public void onPlaybackStateChanged(int state) {
@@ -193,6 +195,21 @@ public final class ExoDashMediaPlayer extends AbstractMediaPlayer implements Uni
         return new ProgressiveMediaSource.Factory(factory, extractors)
                 .setContinueLoadingCheckIntervalBytes(256 * 1024)
                 .createMediaSource(item);
+    }
+
+    @Override
+    public void setVideoTrackEnabled(boolean enabled) {
+        runOnMain(() -> {
+            if (released || videoTrackEnabled == enabled) return;
+            videoTrackEnabled = enabled;
+            if (player != null) applyVideoTrackSelection(player);
+        });
+    }
+
+    private void applyVideoTrackSelection(SimpleExoPlayer current) {
+        current.setTrackSelectionParameters(current.getTrackSelectionParameters().buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, !videoTrackEnabled)
+                .build());
     }
 
     @Override

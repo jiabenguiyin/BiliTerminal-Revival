@@ -1,12 +1,17 @@
 package com.RobinNotBad.BiliClient.activity.video.local;
 
 import android.annotation.SuppressLint;
+import android.content.Intent;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.View;
 import android.view.WindowManager;
+import android.widget.RelativeLayout;
 
 import androidx.annotation.Nullable;
 
+import com.RobinNotBad.BiliClient.R;
+import com.RobinNotBad.BiliClient.activity.SavedPicturesActivity;
 import com.RobinNotBad.BiliClient.activity.base.RefreshListActivity;
 import com.RobinNotBad.BiliClient.adapter.video.DownloadAdapter;
 import com.RobinNotBad.BiliClient.listener.OnItemClickListener;
@@ -17,6 +22,7 @@ import com.RobinNotBad.BiliClient.util.CenterThreadPool;
 import com.RobinNotBad.BiliClient.util.FileUtil;
 import com.RobinNotBad.BiliClient.util.MsgUtil;
 import com.RobinNotBad.BiliClient.util.VideoStorageUtil;
+import com.google.android.material.button.MaterialButton;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -42,6 +48,7 @@ public class DownloadListActivity extends RefreshListActivity {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setPageName("下载列表");
+        addSavedPicturesButton();
         setRefreshing(false);
         weakRef = new WeakReference<>(this);
 
@@ -55,43 +62,50 @@ public class DownloadListActivity extends RefreshListActivity {
                 public void run() {
                     if (adapter == null || !created || isDestroyed())
                         return;
-                    if (DownloadService.section != null) {
-                        boolean needUpdate = false;
-                        if (lastDownloadingId != DownloadService.section.id) {
-                            lastDownloadingId = DownloadService.section.id;
-                            needUpdate = true;
-                        }
-                        if (lastPercent != DownloadService.percent) {
-                            lastPercent = DownloadService.percent;
-                            needUpdate = true;
-                        }
-                        if (lastState == null || !lastState.equals(DownloadService.state)) {
-                            lastState = DownloadService.state;
-                            needUpdate = true;
-                        }
-                        if (needUpdate) {
-                            final int pos = findDownloadingPosition();
-                            if (pos >= 0) {
-                                runOnUiThread(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        adapter.notifyItemChanged(pos);
-                                    }
-                                });
-                            }
-                        }
-                    }
+                    DownloadSection active = DownloadService.section;
+                    if (active == null) return;
+                    float percent = DownloadService.percent;
+                    String state = DownloadService.state;
+                    if (lastDownloadingId == active.id && lastPercent == percent
+                            && android.text.TextUtils.equals(lastState, state)) return;
+                    lastDownloadingId = active.id;
+                    lastPercent = percent;
+                    lastState = state;
+                    runOnUiThread(() -> {
+                        if (isDestroyed() || !DownloadService.isCurrent(active.id)) return;
+                        int pos = findDownloadingPosition(active.id);
+                        if (pos >= 0) adapter.notifyItemChanged(pos);
+                    });
                 }
             }, 300, 500);
         });
 
     }
 
-    private int findDownloadingPosition() {
-        if (sections == null || DownloadService.section == null)
-            return -1;
-        for (int i = 0; i < sections.size(); i++) {
-            if (sections.get(i).id == DownloadService.section.id) {
+    private void addSavedPicturesButton() {
+        MaterialButton pictures = new MaterialButton(this);
+        pictures.setId(R.id.open_saved_pictures);
+        pictures.setText(R.string.saved_pictures);
+        pictures.setSingleLine();
+        pictures.setOnClickListener(view -> startActivity(new Intent(this, SavedPicturesActivity.class)));
+        RelativeLayout.LayoutParams buttonParams = new RelativeLayout.LayoutParams(
+                RelativeLayout.LayoutParams.MATCH_PARENT, MsgUtil.dp(this, 40));
+        int margin = getResources().getDimensionPixelSize(R.dimen.activity_padding_horizontal);
+        buttonParams.setMargins(margin, 0, margin, 0);
+        buttonParams.addRule(RelativeLayout.BELOW, R.id.top);
+        ((RelativeLayout) swipeRefreshLayout.getParent()).addView(pictures, buttonParams);
+        for (View content : new View[]{swipeRefreshLayout, emptyView}) {
+            RelativeLayout.LayoutParams params = (RelativeLayout.LayoutParams) content.getLayoutParams();
+            params.addRule(RelativeLayout.BELOW, pictures.getId());
+            content.setLayoutParams(params);
+        }
+    }
+
+    private int findDownloadingPosition(long id) {
+        ArrayList<DownloadSection> items = adapter.downloadList;
+        if (items == null) return -1;
+        for (int i = 0; i < items.size(); i++) {
+            if (items.get(i).id == id) {
                 return i;
             }
         }
@@ -148,12 +162,6 @@ public class DownloadListActivity extends RefreshListActivity {
                                 if (section.state.equals("downloading")) {
                                     if (DownloadService.isCurrent(section.id)) {
                                         DownloadService.pause();
-                                        MsgUtil.showMsg("已暂停，点击可继续");
-                                        try {
-                                            Thread.sleep(500);
-                                        } catch (InterruptedException ignored) {
-                                        }
-                                        refreshList(false);
                                     } else {
                                         DownloadService.retry(section.id);
                                     }

@@ -37,8 +37,8 @@ public class StableReleaseInstrumentedTest {
     }
 
     @Test public void installedStableAboutMatchesApprovedReleaseAndPreservesData() throws Exception {
-        String version = args.getString("expectedVersion", "1.2.3");
-        int code = Integer.parseInt(args.getString("expectedCode", "2026103003"));
+        String version = args.getString("expectedVersion", "1.2.8");
+        int code = Integer.parseInt(args.getString("expectedCode", "2026122002"));
         PackageInfo info = target.getPackageManager().getPackageInfo(target.getPackageName(), PackageManager.GET_SIGNATURES);
         assertEquals(version, info.versionName);
         assertEquals(code, info.versionCode);
@@ -51,11 +51,14 @@ public class StableReleaseInstrumentedTest {
                 target.getSharedPreferences("stable_release_probe", Context.MODE_PRIVATE).getString("marker", null));
         int logId = target.getResources().getIdentifier("update_log_items", "array", target.getPackageName());
         String[] logs = target.getResources().getStringArray(logId);
-        assertEquals(5, logs.length);
-        assertEquals("优化 Android 4.x、低内存设备和智能手表的运行稳定性", logs[4]);
+        assertEquals(Integer.parseInt(args.getString("noteCount", "6")), logs.length);
+        assertTrue(logs.length > 0);
+        String summary = target.getString(target.getResources().getIdentifier("update_tip", "string", target.getPackageName()));
+        assertEquals("Installed update summary differs", args.getString("expectedSummarySha256"),
+                sha(summary.getBytes("UTF-8")));
         StringBuilder joined = new StringBuilder();
         for (String line : logs) { if (joined.length() > 0) joined.append('\n'); joined.append(line); }
-        assertEquals("Installed update notes differ from the approved five items",
+        assertEquals("Installed update notes differ from the approved release",
                 args.getString("expectedNotesSha256"), sha(joined.toString().getBytes("UTF-8")));
         Activity about = ui.startActivitySync(new Intent().setClassName(target.getPackageName(),
                 "com.RobinNotBad.BiliClient.activity.settings.AboutActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -69,7 +72,7 @@ public class StableReleaseInstrumentedTest {
                 assertEquals("版本号\n" + code, ((TextView) about.findViewById(codeId)).getText().toString());
                 String visibleNotes = ((TextView) about.findViewById(notesId)).getText().toString();
                 for (String line : logs) assertTrue(visibleNotes.contains(line));
-                assertTrue(visibleNotes.endsWith(logs[4]));
+                assertTrue(visibleNotes.endsWith(logs[logs.length - 1]));
                 save(about);
             });
         } finally {

@@ -23,6 +23,8 @@
 -keeppackagenames org.jsoup.nodes
 -keep class com.RobinNotBad.BiliClient.** {*;}
 -keep class tv.danmaku.ijk.media.** {*;}
+# isoparser-default.properties names the box implementations and their constructors.
+-keep class * implements com.coremedia.iso.boxes.Box { *; }
 -keep class com.netease.hearttouch.brotlij.** {*;}
 
 -keepattributes *Annotation*

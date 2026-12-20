@@ -92,12 +92,11 @@
             android:layout_marginRight="2dp"
             android:background="@drawable/background_edittext_privatemsg"
             android:hint="@string/hint_private_message"
-            android:maxLines="3"
             android:maxHeight="80dp"
             android:minWidth="0dp"
             android:minHeight="38dp"
-            android:paddingLeft="6dp"
-            android:paddingRight="6dp"
+            android:paddingLeft="4dp"
+            android:paddingRight="4dp"
             android:paddingTop="6dp"
             android:paddingBottom="6dp"
             android:gravity="top|start"
@@ -107,28 +106,39 @@
             android:textSize="13sp"
             android:inputType="textMultiLine" />
 
+        <androidx.appcompat.widget.AppCompatImageButton
+            android:id="@+id/pick_private_emote_btn"
+            android:layout_width="30dp"
+            android:layout_height="38dp"
+            android:layout_marginRight="2dp"
+            android:background="@drawable/background_button_compat"
+            android:contentDescription="@string/btn_emote"
+            android:padding="5dp"
+            android:scaleType="fitCenter"
+            app:srcCompat="@drawable/icon_private_emote" />
+
         <ImageButton
             android:id="@+id/pick_image_btn"
-            android:layout_width="38dp"
+            android:layout_width="30dp"
             android:layout_height="38dp"
             android:layout_marginRight="2dp"
             android:minWidth="0dp"
             android:minHeight="0dp"
             android:background="@drawable/background_button_compat"
             android:contentDescription="选择图片"
-            android:padding="9dp"
+            android:padding="5dp"
             android:scaleType="fitCenter"
             android:src="@android:drawable/ic_menu_gallery" />
 
         <ImageButton
             android:id="@+id/send_btn"
-            android:layout_width="38dp"
+            android:layout_width="32dp"
             android:layout_height="38dp"
             android:minWidth="0dp"
             android:minHeight="0dp"
             android:background="@drawable/background_privatemsg_send"
             android:contentDescription="发送私信"
-            android:padding="9dp"
+            android:padding="6dp"
             android:scaleType="fitCenter"
             android:src="@drawable/send" />
 

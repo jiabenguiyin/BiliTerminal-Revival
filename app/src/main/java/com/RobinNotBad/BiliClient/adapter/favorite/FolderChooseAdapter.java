@@ -31,19 +31,21 @@ public class FolderChooseAdapter extends RecyclerView.Adapter<FolderChooseAdapte
     final Context context;
     final ArrayList<String> folderList;
     final ArrayList<Boolean> chooseState;
+    final ArrayList<Boolean> initialState;
     final ArrayList<Long> fidList;
     final long aid;
-    boolean adding;
-    public boolean added;
-    public boolean changed;
+    private final Runnable onSaveFinished;
+    private boolean saving;
 
     public FolderChooseAdapter(Context context, ArrayList<String> folderList, ArrayList<Long> fidList,
-                               ArrayList<Boolean> chooseState, long aid) {
+                               ArrayList<Boolean> chooseState, long aid, Runnable onSaveFinished) {
         this.context = context;
         this.folderList = folderList;
         this.fidList = fidList;
         this.chooseState = chooseState;
+        this.initialState = new ArrayList<>(chooseState);
         this.aid = aid;
+        this.onSaveFinished = onSaveFinished;
     }
 
     @NonNull
@@ -66,58 +68,37 @@ public class FolderChooseAdapter extends RecyclerView.Adapter<FolderChooseAdapte
         setCardView(cardView, chooseState.get(position));
 
         holder.itemView.setOnClickListener(view -> {
-            if (!adding && position < chooseState.size() && position < fidList.size()) {
-                adding = true;
-                final int clickedPosition = position;
-                final long clickedFid = fidList.get(clickedPosition);
-                cardView.setStrokeColor(context.getResources().getColor(R.color.low_pink));
-                cardView.setStrokeWidth(ToolsUtil.dp2px(1f));
-
-                if (chooseState.get(clickedPosition)) {
-                    CenterThreadPool.run(() -> {
-                        try {
-                            int result = FavoriteApi.deleteFavorite(aid, clickedFid);
-                            if (result == 0) {
-                                chooseState.set(clickedPosition, false);
-                                ((Activity) context).runOnUiThread(() -> setCardView(cardView, false));
-                                changed = true;
-                            } else
-                                ((Activity) context).runOnUiThread(() -> {
-                                    MsgUtil.showMsg("删除失败！错误码：" + result);
-                                    setCardView(cardView, true);
-                                });
-                        } catch (IOException | JSONException e) {
-                            e.printStackTrace();
-                        } finally {
-                            adding = false;
-                        }
-                    });
-                } else {
-                    cardView.setStrokeColor(context.getResources().getColor(R.color.gray));
-                    cardView.setStrokeWidth(ToolsUtil.dp2px(0.1f));
-                    CenterThreadPool.run(() -> {
-                        try {
-                            int result = FavoriteApi.addFavorite(aid, clickedFid);
-                            if (result == 0) {
-                                chooseState.set(clickedPosition, true);
-                                ((Activity) context).runOnUiThread(() -> setCardView(cardView, true));
-                                changed = true;
-                                added = true;
-                            } else
-                                ((Activity) context).runOnUiThread(() -> {
-                                    MsgUtil.showMsg("添加失败！错误码：" + result);
-                                    setCardView(cardView, false);
-                                });
-                            if (SharedPreferencesUtil.getBoolean("fav_single", false))
-                                ((Activity) context).finish();
-                        } catch (IOException | JSONException e) {
-                            e.printStackTrace();
-                        } finally {
-                            adding = false;
-                        }
-                    });
+            int clickedPosition = holder.getAdapterPosition();
+            if (saving || clickedPosition < 0 || clickedPosition >= chooseState.size()
+                    || clickedPosition >= fidList.size()) return;
+            Activity activity = (Activity) context;
+            if (activity.isFinishing()) return;
+            saving = true;
+            long fid = fidList.get(clickedPosition);
+            boolean adding = !chooseState.get(clickedPosition);
+            cardView.setStrokeColor(context.getResources().getColor(R.color.low_pink));
+            cardView.setStrokeWidth(ToolsUtil.dp2px(1f));
+            CenterThreadPool.run(() -> {
+                String error = null;
+                String failure = adding ? "添加收藏失败" : "取消收藏失败";
+                try {
+                    int result = adding ? FavoriteApi.addFavorite(aid, fid) : FavoriteApi.deleteFavorite(aid, fid);
+                    if (result != 0) error = failure + "（" + result + "）";
+                } catch (IOException | JSONException e) {
+                    error = failure + "，请重试";
                 }
-            }
+                String message = error;
+                activity.runOnUiThread(() -> {
+                    saving = false;
+                    if (message == null) chooseState.set(clickedPosition, adding);
+                    notifyItemChanged(clickedPosition);
+                    if (activity.isFinishing()) return;
+                    if (message != null) MsgUtil.showMsg(message);
+                    if (message == null && adding && SharedPreferencesUtil.getBoolean("fav_single", false))
+                        activity.finish();
+                    onSaveFinished.run();
+                });
+            });
         });
 
     }
@@ -146,11 +127,11 @@ public class FolderChooseAdapter extends RecyclerView.Adapter<FolderChooseAdapte
         }
     }
 
-    public boolean isAllDeleted() {
-        for (boolean b : chooseState) {
-            if (b)
-                return false;
-        }
-        return true;
-    }
+    public boolean isSaving() { return saving; }
+
+    public boolean hasChanges() { return !initialState.equals(chooseState); }
+
+    public boolean wasFavorite() { return initialState.contains(true); }
+
+    public boolean isFavorite() { return chooseState.contains(true); }
 }

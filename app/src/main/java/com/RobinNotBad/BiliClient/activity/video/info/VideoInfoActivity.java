@@ -7,12 +7,14 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
 import android.widget.ImageView;
+import android.widget.RelativeLayout;
 
 import androidx.fragment.app.Fragment;
 import androidx.viewpager.widget.ViewPager;
 
 import com.RobinNotBad.BiliClient.R;
 import com.RobinNotBad.BiliClient.activity.base.BaseActivity;
+import com.RobinNotBad.BiliClient.activity.player.PlayerActivity;
 import com.RobinNotBad.BiliClient.activity.reply.ReplyFragment;
 import com.RobinNotBad.BiliClient.adapter.viewpager.ViewPagerFragmentAdapter;
 import com.RobinNotBad.BiliClient.event.ReplyEvent;
@@ -33,6 +35,7 @@ import java.util.List;
 //视频详情页，但这只是个壳，瓤是VideoInfoFragment、VideoReplyFragment、VideoRcmdFragment
 
 public class VideoInfoActivity extends BaseActivity {
+    public static final String EXTRA_OPEN_COMMENTS = "openComments";
 
     private long aid;
     private String bvid;
@@ -42,10 +45,13 @@ public class VideoInfoActivity extends BaseActivity {
     public Fragment contentFragment;
     private long seek_reply;
     private long seek_root;
+    private boolean openComments;
     private ImageView loading;
     private ViewPager viewPager;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private boolean detailLoadFinished;
+    private String detailListeningToken;
+    private View listeningControls;
 
     //private MediaViewPager2Adapter mediaViewPager2Adapter;
 
@@ -62,11 +68,54 @@ public class VideoInfoActivity extends BaseActivity {
         this.bvid = intent.getStringExtra("bvid");
         this.seek_reply = intent.getLongExtra("seekReply", -1);
         this.seek_root = intent.getLongExtra("seekRoot", seek_reply);
+        this.openComments = intent.getBooleanExtra(EXTRA_OPEN_COMMENTS, false);
 
         viewPager = findViewById(R.id.viewPager);
         loading = findViewById(R.id.loading);
+        detailListeningToken = intent.getStringExtra(PlayerActivity.EXTRA_DETAIL_LISTEN_TOKEN);
+        PlayerActivity player = PlayerActivity.findDetailListeningPlayer(detailListeningToken);
+        if (player != null) {
+            player.bindListeningDetail(this);
+            showListeningControls();
+        }
         if (type.equals("media")) initMediaInfoView();
         else initVideoInfoView();
+    }
+
+    private void showListeningControls() {
+        RelativeLayout root = (RelativeLayout) viewPager.getParent();
+        listeningControls = getLayoutInflater().inflate(R.layout.view_detail_listening_controls, root, false);
+        RelativeLayout.LayoutParams params = (RelativeLayout.LayoutParams) listeningControls.getLayoutParams();
+        params.addRule(RelativeLayout.BELOW, R.id.top);
+        root.addView(listeningControls, params);
+        setContentAnchor(R.id.detail_listening_controls);
+        listeningControls.findViewById(R.id.detail_listening_return).setOnClickListener(view -> super.finish());
+        listeningControls.findViewById(R.id.detail_listening_stop).setOnClickListener(view -> finish());
+    }
+
+    private void setContentAnchor(int anchor) {
+        for (int id : new int[]{R.id.viewPager, R.id.loading, R.id.text_tutorial_pager}) {
+            View content = findViewById(id);
+            RelativeLayout.LayoutParams params = (RelativeLayout.LayoutParams) content.getLayoutParams();
+            params.addRule(RelativeLayout.BELOW, anchor);
+            content.setLayoutParams(params);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (listeningControls != null && PlayerActivity.findDetailListeningPlayer(detailListeningToken) == null) {
+            listeningControls.setVisibility(View.GONE);
+            setContentAnchor(R.id.top);
+        }
+    }
+
+    @Override
+    public void finish() {
+        PlayerActivity player = PlayerActivity.findDetailListeningPlayer(detailListeningToken);
+        if (player != null) player.finish();
+        super.finish();
     }
 
 
@@ -123,7 +172,7 @@ public class VideoInfoActivity extends BaseActivity {
             viewPager.setOffscreenPageLimit(1);
             ViewPagerFragmentAdapter vpfAdapter = new ViewPagerFragmentAdapter(getSupportFragmentManager(), fragmentList);
             viewPager.setAdapter(vpfAdapter);
-            if (seek_reply != -1) viewPager.setCurrentItem(1);
+            if (openComments || seek_reply != -1) viewPager.setCurrentItem(1, false);
         }).onFailure((error) -> {
             if (detailLoadFinished || isFinishing() || isDestroyed()) return;
             detailLoadFinished = true;

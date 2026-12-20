@@ -50,14 +50,16 @@ public class SearchHistoryAdapter extends RecyclerView.Adapter<SearchHistoryAdap
         holder.show(historyList.get(position));
 
         holder.itemView.setOnClickListener(view -> {
-            if (clickListener != null) {
-                clickListener.onItemClick(position);
+            int current = holder.getAdapterPosition();
+            if (clickListener != null && current != RecyclerView.NO_POSITION) {
+                clickListener.onItemClick(current);
             }
         });
 
         holder.itemView.setOnLongClickListener(view -> {
-            if (longClickListener != null) {
-                longClickListener.onItemLongClick(position);
+            int current = holder.getAdapterPosition();
+            if (longClickListener != null && current != RecyclerView.NO_POSITION) {
+                longClickListener.onItemLongClick(current);
                 return true;
             } else
                 return false;

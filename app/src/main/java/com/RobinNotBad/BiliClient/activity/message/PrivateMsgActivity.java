@@ -6,6 +6,7 @@ import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import java.io.IOException;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
@@ -22,9 +23,11 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.RobinNotBad.BiliClient.R;
+import com.RobinNotBad.BiliClient.activity.EmoteActivity;
 import com.RobinNotBad.BiliClient.activity.base.BaseActivity;
 import com.RobinNotBad.BiliClient.adapter.message.PrivateMsgAdapter;
 import com.RobinNotBad.BiliClient.api.ImageUploadApi;
+import com.RobinNotBad.BiliClient.api.EmoteApi;
 import com.RobinNotBad.BiliClient.api.PrivateMsgApi;
 import com.RobinNotBad.BiliClient.model.PrivateMessage;
 import com.RobinNotBad.BiliClient.ui.widget.recycler.CustomLinearManager;
@@ -56,6 +59,7 @@ public class PrivateMsgActivity extends BaseActivity {
     EditText contentEt;
     ImageButton sendBtn;
     ImageButton pickImageBtn;
+    ImageButton pickEmoteBtn;
     View layout_input;
     View imagePreviewContainer;
     LinearLayout imagePreviewRow;
@@ -67,6 +71,19 @@ public class PrivateMsgActivity extends BaseActivity {
     private final ArrayList<Uri> selectedImages = new ArrayList<>();
     private boolean sending;
     private boolean previewExpanded;
+
+    private final ActivityResultLauncher<Intent> emoteLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (result.getResultCode() != RESULT_OK || result.getData() == null) return;
+                String emote = result.getData().getStringExtra("text");
+                if (emote == null || emote.isEmpty()) return;
+                android.text.Editable draft = contentEt.getText();
+                int start = contentEt.getSelectionStart(), end = contentEt.getSelectionEnd();
+                if (start < 0 || end < 0) start = end = draft.length();
+                int insertAt = Math.min(start, end);
+                draft.replace(insertAt, Math.max(start, end), emote);
+                contentEt.setSelection(insertAt + emote.length());
+            });
 
     private final ActivityResultLauncher<Intent> imageLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -95,6 +112,7 @@ public class PrivateMsgActivity extends BaseActivity {
         contentEt = findViewById(R.id.msg_input_et);
         sendBtn = findViewById(R.id.send_btn);
         pickImageBtn = findViewById(R.id.pick_image_btn);
+        pickEmoteBtn = findViewById(R.id.pick_private_emote_btn);
         layout_input = findViewById(R.id.layout_input);
         imagePreviewContainer = findViewById(R.id.image_preview_container);
         imagePreviewRow = findViewById(R.id.image_preview_row);
@@ -106,6 +124,11 @@ public class PrivateMsgActivity extends BaseActivity {
 
         Intent intent = getIntent();
         uid = intent.getLongExtra("uid", 114514);
+        String draft = intent.getStringExtra("draft");
+        if (savedInstanceState == null && draft != null) {
+            contentEt.setText(draft);
+            contentEt.setSelection(contentEt.length());
+        }
         Log.e("", String.valueOf(uid));
 
         MsgUtil.showMsg("私信有可能被拦截\n尽量不要用终端发私信喵");
@@ -173,6 +196,8 @@ public class PrivateMsgActivity extends BaseActivity {
                 updateImagePreview();
             }
         });
+        pickEmoteBtn.setOnClickListener(view -> emoteLauncher.launch(
+                new Intent(this, EmoteActivity.class).putExtra("from", EmoteApi.BUSINESS_PRIVATE_MESSAGE)));
         sendBtn.setOnClickListener(view -> sendMessage());
     }
 
@@ -283,13 +308,19 @@ public class PrivateMsgActivity extends BaseActivity {
             return;
         }
         sending = true;
+        final long sendingAccount=SharedPreferencesUtil.getLong(SharedPreferencesUtil.mid,0);
+        if(sendingAccount<=0){sending=false;MsgUtil.showMsg("请先登录后发送私信");return;}
+        final long thanksAccount=getIntent().getLongExtra("thanks_account",0);
+        if(thanksAccount>0&&thanksAccount!=sendingAccount){sending=false;MsgUtil.showMsg("账号已切换，请重新打开感谢入口");return;}
         sendBtn.setEnabled(false);
         pickImageBtn.setEnabled(false);
+        pickEmoteBtn.setEnabled(false);
         CenterThreadPool.run(() -> {
             boolean success = true;
             String failureMessage = "发送失败";
             try {
-                long selfUid = SharedPreferencesUtil.getLong(SharedPreferencesUtil.mid, 114514);
+                long selfUid = sendingAccount;
+                if(selfUid!=SharedPreferencesUtil.getLong(SharedPreferencesUtil.mid,0))throw new IOException("账号已切换，请重试");
                 if (!content.trim().isEmpty()) {
                     JSONObject result = PrivateMsgApi.sendMsg(selfUid, uid, PrivateMessage.TYPE_TEXT,
                             System.currentTimeMillis() / 1000,
@@ -297,6 +328,9 @@ public class PrivateMsgActivity extends BaseActivity {
                     if (result.optInt("code", -1) != 0) {
                         success = false;
                         failureMessage = result.optString("message", "文字消息发送失败");
+                    } else if(thanksAccount==sendingAccount) {
+                        com.RobinNotBad.BiliClient.util.MessageThanksState.confirmSent(sendingAccount,
+                                getIntent().getLongExtra("thanks_notice_id",0),uid);
                     }
                 }
                 for (Uri image : images) {
@@ -320,6 +354,7 @@ public class PrivateMsgActivity extends BaseActivity {
                 sending = false;
                 sendBtn.setEnabled(true);
                 pickImageBtn.setEnabled(true);
+                pickEmoteBtn.setEnabled(true);
                 if (finalSuccess) {
                     contentEt.setText("");
                     selectedImages.clear();

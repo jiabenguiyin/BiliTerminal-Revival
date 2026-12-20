@@ -70,8 +70,7 @@ public class DownloadAdapter extends RecyclerView.Adapter<DownloadAdapter.Downlo
         DownloadSection section = downloadList.get(position);
         holder.show(section, context);
 
-        if (section.state.equals("downloading") && DownloadService.section != null
-                && DownloadService.section.id == section.id) {
+        if (section.state.equals("downloading") && DownloadService.isCurrent(section.id)) {
             holder.showProgress(DownloadService.state, DownloadService.percent);
         } else {
             holder.showProgress(null, -1);
@@ -121,7 +120,9 @@ public class DownloadAdapter extends RecyclerView.Adapter<DownloadAdapter.Downlo
             title.setText(section.name_short);
             switch (section.state) {
                 case "error":
-                    extra.setText((section.lastError.isEmpty() ? "下载失败" : section.lastError) + " · 点击重试");
+                    extra.setText(section.interruptedBySubtitles()
+                            ? "上次字幕下载中断 · 点击继续缓存"
+                            : (section.lastError.isEmpty() ? "下载失败" : section.lastError) + " · 点击重试");
                     break;
                 case "none":
                     extra.setText("等待下载 · 点击继续");
@@ -146,8 +147,13 @@ public class DownloadAdapter extends RecyclerView.Adapter<DownloadAdapter.Downlo
 
         @SuppressLint({"SetTextI18n"})
         public void showProgress(String state, float percent) {
-            if (state == null || percent == -1) {
+            if (state == null) {
                 progress.setVisibility(View.GONE);
+                return;
+            }
+            if (percent < 0) {
+                progress.setVisibility(View.GONE);
+                extra.setText(DownloadService.started ? state + " · 点击暂停" : state);
                 return;
             }
             progress.setVisibility(View.VISIBLE);

@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
+import android.net.Uri;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -46,6 +47,7 @@ public final class ImageViewerPage extends FrameLayout {
     private static final ExecutorService TILE_EXECUTOR = Executors.newFixedThreadPool(2);
     private final TextView status;
     private final String source;
+    private final File localPicture;
     private final com.bumptech.glide.RequestManager requests;
     private final long heapBytes = Runtime.getRuntime().maxMemory();
     private final CustomViewTarget<ImageViewerPage, File> fileTarget;
@@ -57,7 +59,10 @@ public final class ImageViewerPage extends FrameLayout {
     public ImageViewerPage(Context context, String url, boolean original) {
         super(context);
         requests = Glide.with(this);
-        source = original ? GlideUtil.url_original(url) : GlideUtil.url_hq(url);
+        Uri uri = url == null ? null : Uri.parse(url);
+        localPicture = uri != null && "file".equals(uri.getScheme()) && uri.getPath() != null
+                ? new File(uri.getPath()) : null;
+        source = localPicture != null ? null : (original ? GlideUtil.url_original(url) : GlideUtil.url_hq(url));
         status = new TextView(context);
         status.setTextColor(Color.WHITE);
         status.setGravity(Gravity.CENTER);
@@ -68,30 +73,37 @@ public final class ImageViewerPage extends FrameLayout {
             @Override public void onLoadFailed(@Nullable Drawable errorDrawable) { failed("图片加载失败，点击重试"); }
             @Override protected void onResourceCleared(@Nullable Drawable placeholder) { clearContent(); }
             @Override public void onResourceReady(@NonNull File file, @Nullable Transition<? super File> transition) {
-                final int request = generation;
-                CenterThreadPool.run(() -> {
-                    BitmapFactory.Options bounds = new BitmapFactory.Options();
-                    bounds.inJustDecodeBounds = true;
-                    try { BitmapFactory.decodeFile(file.getAbsolutePath(), bounds); }
-                    catch (RuntimeException error) {
-                        post(() -> { if (!released && request == generation) failed("图片解码失败，点击重试"); });
-                        return;
-                    }
-                    post(() -> {
-                        if (released || request != generation) return;
-                        if (!ImageDisplayPolicy.validDimensions(bounds.outWidth, bounds.outHeight)) {
-                            failed("图片格式或尺寸不受支持，点击重试");
-                        } else if ("image/jpeg".equals(bounds.outMimeType) || "image/png".equals(bounds.outMimeType)
-                                || "image/webp".equals(bounds.outMimeType)) {
-                            showTiled(file, bounds.outWidth, bounds.outHeight);
-                        } else {
-                            showPreview(file, "image/gif".equals(bounds.outMimeType), bounds.outWidth, bounds.outHeight);
-                        }
-                    });
-                });
+                inspectImage(file);
             }
         };
         load();
+    }
+
+    private void inspectImage(File file) {
+        final int request = generation;
+        CenterThreadPool.run(() -> {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            try {
+                BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+            } catch (RuntimeException error) {
+                post(() -> {
+                    if (!released && request == generation) failed("图片解码失败，点击重试");
+                });
+                return;
+            }
+            post(() -> {
+                if (released || request != generation) return;
+                if (!ImageDisplayPolicy.validDimensions(bounds.outWidth, bounds.outHeight)) {
+                    failed("图片格式或尺寸不受支持，点击重试");
+                } else if ("image/jpeg".equals(bounds.outMimeType) || "image/png".equals(bounds.outMimeType)
+                        || "image/webp".equals(bounds.outMimeType)) {
+                    showTiled(file, bounds.outWidth, bounds.outHeight);
+                } else {
+                    showPreview(file, "image/gif".equals(bounds.outMimeType), bounds.outWidth, bounds.outHeight);
+                }
+            });
+        });
     }
 
     private void load() {
@@ -102,6 +114,10 @@ public final class ImageViewerPage extends FrameLayout {
         status.setVisibility(View.VISIBLE);
         status.setGravity(Gravity.CENTER);
         status.setOnClickListener(null);
+        if (localPicture != null) {
+            inspectImage(localPicture);
+            return;
+        }
         // File targets cache compressed data, not a decoded full-size drawable.
         com.bumptech.glide.RequestBuilder<File> request = requests.asFile().load(source).diskCacheStrategy(DiskCacheStrategy.DATA);
         // A successfully downloaded but corrupt file must not poison every manual retry.

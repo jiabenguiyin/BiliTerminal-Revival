@@ -9,4 +9,6 @@ public interface UnifiedDashPlayer {
     void setPlaybackSpeed(float speed);
 
     void setAudioSource(String url, Map<String, String> headers);
+
+    void setVideoTrackEnabled(boolean enabled);
 }

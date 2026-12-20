@@ -65,6 +65,36 @@ public class MediaSearchInstrumentedTest {
     private OkHttpClient originalClient;
     private SearchActivity activity;
 
+    @Test public void longPressSearchClearsHistoryOnlyAfterConfirmation() throws Exception {
+        String savedHistory = "[\"互动视频\",\"音乐\"]";
+        SharedPreferencesUtil.putString(SharedPreferencesUtil.search_history, savedHistory);
+        relaunchSearch();
+        await(() -> activity.searchHistoryAdapter != null && activity.searchHistoryAdapter.getItemCount() == 2);
+        Field field = SearchActivity.class.getDeclaredField("clearHistoryDialog");
+        field.setAccessible(true);
+        for (int decision : new int[]{androidx.appcompat.app.AlertDialog.BUTTON_NEGATIVE,
+                androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE}) {
+            instrumentation.runOnMainSync(() -> {
+                assertTrue(activity.findViewById(R.id.search).performLongClick());
+                try {
+                    androidx.appcompat.app.AlertDialog dialog = (androidx.appcompat.app.AlertDialog) field.get(activity);
+                    assertNotNull(dialog);
+                    assertTrue(dialog.isShowing());
+                    dialog.getButton(decision).performClick();
+                } catch (IllegalAccessException error) {
+                    throw new AssertionError(error);
+                }
+            });
+            instrumentation.waitForIdleSync();
+            int count = decision == androidx.appcompat.app.AlertDialog.BUTTON_NEGATIVE ? 2 : 0;
+            assertEquals(count, activity.searchHistoryAdapter.getItemCount());
+            assertEquals(count == 2 ? savedHistory : "[]",
+                    SharedPreferencesUtil.getString(SharedPreferencesUtil.search_history, ""));
+        }
+        relaunchSearch();
+        await(() -> activity.searchHistoryAdapter != null && activity.searchHistoryAdapter.getItemCount() == 0);
+    }
+
     @Before public void setup() throws Exception {
         SharedPreferences preferences = SharedPreferencesUtil.getSharedPreferences();
         for (String key : new String[]{"tutorial_ver_search", "tutorial_pager_SearchActivity",

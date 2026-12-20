@@ -292,7 +292,7 @@ public class UserDynamicAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
             this.followBtn.setTag(userInfo);
             Runnable relationChanged=()->{if(followBtn.getTag()==userInfo)this.setFollowState(userInfo);};
             this.followBtn.setOnClickListener(btn -> com.RobinNotBad.BiliClient.ui.UserRelationActions.toggleFollow(context,userInfo,relationChanged));
-            this.followBtn.setOnLongClickListener(btn -> com.RobinNotBad.BiliClient.ui.UserRelationActions.show(context,userInfo,relationChanged));
+            this.followBtn.setOnLongClickListener(btn -> com.RobinNotBad.BiliClient.ui.UserRelationActions.showProfile(context,userInfo,relationChanged));
 
             this.setFollowState(userInfo);
 

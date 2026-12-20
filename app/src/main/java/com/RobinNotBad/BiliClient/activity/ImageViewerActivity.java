@@ -1,8 +1,11 @@
 package com.RobinNotBad.BiliClient.activity;
 
 import android.annotation.SuppressLint;
+import android.content.Context;
 import android.content.Intent;
+import android.net.Uri;
 import android.os.Bundle;
+import android.view.View;
 import android.widget.ImageButton;
 import android.widget.TextView;
 
@@ -15,11 +18,19 @@ import com.RobinNotBad.BiliClient.ui.widget.PhotoViewpager;
 import com.RobinNotBad.BiliClient.util.FileUtil;
 import com.RobinNotBad.BiliClient.util.MsgUtil;
 
-import java.util.ArrayList;
+import java.io.File;
+import java.util.Collections;
+import java.util.List;
 
 public class ImageViewerActivity extends BaseActivity {
+    private static final String EXTRA_SAVED_PICTURE = "saved_picture_path";
     private long longClickTimestamp;
     private PhotoViewpager viewPager;
+
+    public static Intent savedPictureIntent(Context context, File picture) {
+        return new Intent(context, ImageViewerActivity.class)
+                .putExtra(EXTRA_SAVED_PICTURE, picture.getAbsolutePath());
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -27,7 +38,11 @@ public class ImageViewerActivity extends BaseActivity {
         setTheme(R.style.Theme_BiliClient);
         setContentView(R.layout.activity_image_viewer);
 
-        ArrayList<String> imageList = getIntent().getStringArrayListExtra("imageList");
+        String savedPicturePath = getIntent().getStringExtra(EXTRA_SAVED_PICTURE);
+        boolean local = savedPicturePath != null;
+        List<String> imageList = local
+                ? Collections.singletonList(Uri.fromFile(new File(savedPicturePath)).toString())
+                : getIntent().getStringArrayListExtra("imageList");
         if (imageList == null || imageList.isEmpty()) {
             MsgUtil.showMsg("没有可查看的图片");
             finish();
@@ -39,7 +54,10 @@ public class ImageViewerActivity extends BaseActivity {
         pageText.setText("第 1/" + imageList.size() + "张");
 
         ImageButton download = findViewById(R.id.btn_download);
-        download.setOnClickListener(v -> {
+        if (local) {
+            download.setVisibility(View.GONE);
+            pageText.setVisibility(View.GONE);
+        } else download.setOnClickListener(v -> {
             long now = System.currentTimeMillis();
             if (now - longClickTimestamp < 3000) {
                 Intent downloadIntent = new Intent(this, DownloadActivity.class)

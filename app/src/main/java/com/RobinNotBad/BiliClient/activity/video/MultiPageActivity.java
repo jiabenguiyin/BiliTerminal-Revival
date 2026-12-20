@@ -33,7 +33,7 @@ public class MultiPageActivity extends BaseActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_simple_list);
         RecyclerView recyclerView = findViewById(R.id.recyclerView);
-        findViewById(R.id.top).setOnClickListener(view -> finish());
+        setTopbarBackAction(this::finish);
 
         TextView textView = findViewById(R.id.pageName);
         textView.setText("请选择分页");

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/detail_listening_controls"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="horizontal"
+    android:paddingLeft="@dimen/activity_padding_horizontal"
+    android:paddingRight="@dimen/activity_padding_horizontal">
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/detail_listening_return"
+        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:layout_marginRight="6dp"
+        android:minWidth="0dp"
+        android:minHeight="42dp"
+        android:paddingLeft="4dp"
+        android:paddingRight="4dp"
+        android:text="@string/detail_return_to_player"
+        android:textSize="12sp" />
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/detail_listening_stop"
+        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:minWidth="0dp"
+        android:minHeight="42dp"
+        android:paddingLeft="4dp"
+        android:paddingRight="4dp"
+        android:text="@string/detail_stop_listening"
+        android:textSize="12sp" />
+</LinearLayout>

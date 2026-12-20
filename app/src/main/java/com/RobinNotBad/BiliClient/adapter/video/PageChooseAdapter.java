@@ -54,13 +54,15 @@ public class PageChooseAdapter extends RecyclerView.Adapter<PageChooseAdapter.Ho
         holder.folder_name.setText(nameList.get(position));
 
         holder.itemView.setOnClickListener(view -> {
-            if (onItemClickListener != null)
-                onItemClickListener.onItemClick(position);
+            int current = holder.getAdapterPosition();
+            if (onItemClickListener != null && current != RecyclerView.NO_POSITION)
+                onItemClickListener.onItemClick(current);
         });
 
         holder.itemView.setOnLongClickListener(view -> {
-            if (onItemLongClickListener != null) {
-                onItemLongClickListener.onItemLongClick(position);
+            int current = holder.getAdapterPosition();
+            if (onItemLongClickListener != null && current != RecyclerView.NO_POSITION) {
+                onItemLongClickListener.onItemLongClick(current);
                 return true;
             } else
                 return false;

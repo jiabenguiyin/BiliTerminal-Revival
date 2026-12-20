@@ -5,14 +5,22 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.os.Build;
 import androidx.appcompat.app.AlertDialog;
+import androidx.core.util.Consumer;
+import com.RobinNotBad.BiliClient.R;
+import com.RobinNotBad.BiliClient.api.FollowApi;
 import com.RobinNotBad.BiliClient.api.UserRelationApi;
+import com.RobinNotBad.BiliClient.event.FollowGroupsChangedEvent;
 import com.RobinNotBad.BiliClient.model.UserInfo;
 import com.RobinNotBad.BiliClient.util.CenterThreadPool;
 import com.RobinNotBad.BiliClient.util.FollowRelationUtil;
 import com.RobinNotBad.BiliClient.util.MsgUtil;
+import org.greenrobot.eventbus.EventBus;
+import java.io.IOException;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Shared profile/author actions. Opening a menu, cancelling or reading never posts. */
 public final class UserRelationActions {
@@ -20,14 +28,36 @@ public final class UserRelationActions {
     private static final Set<String> PENDING=new HashSet<>();
     private UserRelationActions() {}
     public static boolean show(Context context,UserInfo user,Runnable changed) {
+        return show(context, user, changed, false);
+    }
+
+    public static boolean showProfile(Context context, UserInfo user, Runnable changed) {
+        return show(context, user, changed, true);
+    }
+
+    private static boolean show(Context context, UserInfo user, Runnable changed, boolean includeSpecialFollow) {
         Controller action=create(context,user,changed);
-        if(action!=null)action.loadMenu();
+        if(action!=null)action.loadMenu(includeSpecialFollow);
         return true;
     }
+
+    public static AlertDialog specialFollowConfirmation(Context context, String name, boolean enable, Runnable confirmed) {
+        int action = enable ? R.string.follow_special_enable : R.string.follow_special_disable;
+        AtomicBoolean submitted = new AtomicBoolean();
+        return new AlertDialog.Builder(context)
+                .setTitle(action)
+                .setMessage(context.getString(enable ? R.string.follow_special_enable_confirm
+                        : R.string.follow_special_disable_confirm, name))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(action, (dialog, which) -> {
+                    if (submitted.compareAndSet(false, true)) confirmed.run();
+                }).create();
+    }
+
     public static void toggleFollow(Context context,UserInfo user,Runnable changed) {
         Controller action=create(context,user,changed);
         if(action==null)return;
-        if(FollowRelationUtil.isBlockedAttribute(user.relationAttribute)){action.loadMenu();return;}
+        if(FollowRelationUtil.isBlockedAttribute(user.relationAttribute)){action.loadMenu(false);return;}
         if(FollowRelationUtil.isFollowingAttribute(user.relationAttribute))action.confirm(FollowRelationUtil.getUnfollowAction(user.relationAttribute));
         else action.submit(1);
     }
@@ -68,30 +98,89 @@ public final class UserRelationActions {
             });
             OPEN.put(owner,dialog);dialog.show();
         }
-        void loadMenu(){
-            AlertDialog loading=new AlertDialog.Builder(owner).setTitle("用户操作").setMessage("正在获取用户关系…").setNegativeButton("取消",null).create();
-            display(loading);
-            CenterThreadPool.run(()->{
-                try {
-                    int attribute=UserRelationApi.getAttribute(session,target);
-                    owner.runOnUiThread(()->{
-                        if(!current()||!loading.isShowing()){loading.dismiss();return;}
-                        user.relationAttribute=attribute;user.followed=FollowRelationUtil.isFollowingAttribute(attribute);
-                        if(changed!=null)changed.run();loading.dismiss();menu();
-                    });
-                }catch(Exception error){owner.runOnUiThread(()->{boolean visible=loading.isShowing();loading.dismiss();if(current()&&visible)MsgUtil.err(error);});}
+        void loadMenu(boolean includeSpecialFollow) {
+            load("正在获取用户关系…", () -> UserRelationApi.getAttribute(session, target), attribute -> {
+                user.relationAttribute = attribute;
+                user.followed = FollowRelationUtil.isFollowingAttribute(attribute);
+                if (changed != null) changed.run();
+                menu(includeSpecialFollow);
             });
         }
-        void menu(){
+
+        <T> void load(String message, Callable<T> operation, Consumer<T> loaded) {
+            AlertDialog loading = new AlertDialog.Builder(owner).setTitle("用户操作").setMessage(message)
+                    .setNegativeButton(android.R.string.cancel, null).create();
+            display(loading);
+            CenterThreadPool.run(() -> {
+                try {
+                    T result = operation.call();
+                    owner.runOnUiThread(() -> {
+                        boolean visible = loading.isShowing();
+                        loading.dismiss();
+                        if (current() && visible) loaded.accept(result);
+                    });
+                } catch (Exception error) {
+                    owner.runOnUiThread(() -> {
+                        boolean visible = loading.isShowing();
+                        loading.dismiss();
+                        if (current() && visible) MsgUtil.err(error);
+                    });
+                }
+            });
+        }
+        void menu(boolean includeSpecialFollow) {
             if(!current())return;
             final boolean blocked=FollowRelationUtil.isBlockedAttribute(user.relationAttribute);
             final boolean following=FollowRelationUtil.isFollowingAttribute(user.relationAttribute);
-            String[] labels=blocked?new String[]{"移出黑名单"}:new String[]{following?"取消关注":"关注","拉黑"};
+            String[] labels;
+            if (blocked) labels = new String[]{"移出黑名单"};
+            else if (following && includeSpecialFollow)
+                labels = new String[]{"取消关注", "拉黑", owner.getString(R.string.follow_special)};
+            else labels = new String[]{following ? "取消关注" : "关注", "拉黑"};
             display(new AlertDialog.Builder(owner).setTitle(user.name).setItems(labels,(dialog,which)->{
                 if(!current())return;
+                if (which == 2) {
+                    loadSpecialFollow();
+                    return;
+                }
                 int action=blocked?6:which==1?5:following?FollowRelationUtil.getUnfollowAction(user.relationAttribute):1;
                 if(action==1)submit(action);else confirm(action);
             }).setNegativeButton("取消",null).create());
+        }
+
+        void loadSpecialFollow() {
+            try {
+                FollowApi.GroupSession groups = new FollowApi.GroupSession(session.mid);
+                load(owner.getString(R.string.follow_special_loading), () -> groups.isSpecialFollow(target),
+                        special -> display(specialFollowConfirmation(owner, user.name, !special,
+                                () -> submitSpecialFollow(groups, !special))));
+            } catch (IOException error) {
+                MsgUtil.showMsg(error.getMessage());
+            }
+        }
+
+        void submitSpecialFollow(FollowApi.GroupSession groups, boolean enable) {
+            if (!current() || !groups.isCurrent()) return;
+            synchronized (PENDING) {
+                if (!PENDING.add(key)) return;
+            }
+            CenterThreadPool.run(() -> {
+                try {
+                    if (!session.isCurrent()) return;
+                    groups.setSpecialFollow(target, enable);
+                    owner.runOnUiThread(() -> {
+                        EventBus.getDefault().post(new FollowGroupsChangedEvent(session.mid));
+                        if (current()) MsgUtil.showMsg(owner.getString(enable
+                                ? R.string.follow_special_enabled : R.string.follow_special_disabled));
+                    });
+                } catch (Exception error) {
+                    owner.runOnUiThread(() -> {
+                        if (current()) MsgUtil.err(error);
+                    });
+                } finally {
+                    synchronized (PENDING) { PENDING.remove(key); }
+                }
+            });
         }
         void confirm(int action){
             if(!current())return;

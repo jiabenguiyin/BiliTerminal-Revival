@@ -65,7 +65,7 @@ public class RecommendApi {
             String title = card.getString("title");    //标题
             String upName = card.getJSONObject("owner").getString("name");  //up主名字
             String view = StringUtil.toWan(card.getJSONObject("stat").getInt("view")) + "观看";    //播放量
-            videoCardList.add(new VideoCard(title, upName, view, cover, 0, bvid));
+            videoCardList.add(new VideoCard(title, upName, view, cover, card.optLong("id", 0), bvid));
         }
     }
 

@@ -61,7 +61,8 @@ public class CollectionPlaybackReturnInstrumentedTest {
                 "player_loop", "player_autolandscape", "player_audio_only", "player_subtitle_autoshow",
                 "player_show_online", "player_show_viewpoints", "pref_switch_danmaku", "tags_enable",
                 "related_enable", "tutorial_pager_VideoInfoActivity",
-                SharedPreferencesUtil.PLAYER_SHOW_COLLECTION_PLAYBACK}) preference(key, false);
+                SharedPreferencesUtil.PLAYER_SHOW_COLLECTION_PLAYBACK,
+                SharedPreferencesUtil.PLAYER_LISTEN_ON_DETAIL}) preference(key, false);
         preference("player", "terminalPlayer");
         preference("play_qn", 16); preference("play_qn_mobile", 16); preference("play_qn_wifi", 16);
         preference("tutorial_ver_video", 99);
@@ -157,6 +158,52 @@ public class CollectionPlaybackReturnInstrumentedTest {
         assertEquals(1, jumps.getHits()); assertEquals(1, players.getHits());
     }
 
+    @Test public void returningToDetailContinuesAudioAndLetsTheUserStopIt() throws Exception {
+        launch(false);
+        SharedPreferencesUtil.putBoolean(SharedPreferencesUtil.PLAYER_LISTEN_ON_DETAIL, true);
+        SharedPreferencesUtil.putBoolean(SharedPreferencesUtil.PLAYER_SHOW_COLLECTION_PLAYBACK, false);
+        main(() -> {
+            SharedPreferencesUtil.putBoolean("player_loop", true);
+            set("loop_enabled", true);
+            call("refreshCollectionPlaybackSettings");
+            call("playerResume");
+            player.onBackPressed();
+        });
+        awaitListeningDetail();
+        assertTrue((Boolean) field(player, PlayerActivity.class, "backgroundPlaybackActive"));
+        assertTrue((Boolean) field(player, PlayerActivity.class, "isPlaying"));
+        await(() -> returned.replyFragment != null);
+        assertFalse(player.isFinishing());
+        assertTrue((Boolean) field(player, PlayerActivity.class, "isAudioOnlyMode"));
+        assertEquals(FIRST, returned.getIntent().getLongExtra("aid", 0));
+        IMediaPlayer decoder = (IMediaPlayer) field(player, PlayerActivity.class, "ijkPlayer");
+        long position = decoder.getCurrentPosition();
+        await(() -> decoder.getCurrentPosition() > position + 150);
+        main(() -> assertTrue(returned.findViewById(R.id.detail_listening_return).performClick()));
+        await(() -> resumed(player));
+        assertFalse(player.isFinishing());
+
+        main(player::onBackPressed);
+        awaitListeningDetail();
+        main(() -> assertTrue(returned.findViewById(R.id.detail_listening_stop).performClick()));
+        await(() -> resumed(original) && player.isFinishing());
+        assertHistory(FIRST, FIRST + 10);
+        assertEquals(1, players.getHits());
+    }
+
+    private void awaitListeningDetail() throws Exception {
+        await(() -> {
+            for (Activity active : ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)) {
+                if (active instanceof VideoInfoActivity
+                        && active.getIntent().hasExtra(PlayerActivity.EXTRA_DETAIL_LISTEN_TOKEN)) {
+                    returned = (VideoInfoActivity) active;
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+
     @Test public void differentVideoAfterPartsRemovesStaleDetailAndPartChooser() throws Exception {
         launch(true); next(); awaitItem(FIRST, 1); next(); awaitItem(SECOND, 0);
         back(); assertReturned(SECOND);
@@ -171,6 +218,19 @@ public class CollectionPlaybackReturnInstrumentedTest {
         main(() -> call("skipPlaybackItem", new Class[]{boolean.class}, false)); awaitItem(FIRST, 0);
         back(); await(() -> resumed(original));
         assertEquals(1, details.getHits()); assertResult(FIRST, FIRST + 10, true);
+    }
+
+    @Test public void returningHomeSuppressesAutomaticCurrentVideoDetailNavigation() throws Exception {
+        launch(false); next(); awaitItem(SECOND, 0);
+        main(() -> {
+            player.getIntent().putExtra(com.RobinNotBad.BiliClient.BiliTerminal.RETURNING_HOME, true);
+            jump.getIntent().putExtra(com.RobinNotBad.BiliClient.BiliTerminal.RETURNING_HOME, true);
+        });
+        back(); await(() -> resumed(original));
+        assertEquals("Return-home result must not reopen the latest video detail", 1, details.getHits());
+        assertTrue(jump.isFinishing() || jump.isDestroyed());
+        assertResult(SECOND, SECOND + 10, true);
+        assertHistory(SECOND, SECOND + 10);
     }
 
     @Test public void disablingCollectionAfterAdvanceStillReturnsCurrentVideo() throws Exception {

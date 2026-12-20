@@ -1,9 +1,13 @@
 package com.RobinNotBad.BiliClient.util;
 
+import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Pair;
 
 import com.RobinNotBad.BiliClient.activity.search.SearchActivity;
@@ -20,6 +24,7 @@ import java.util.regex.Pattern;
 
 import okhttp3.Response;
 import okhttp3.ResponseBody;
+import okhttp3.HttpUrl;
 
 public class LinkUrlUtil {
     public static final int TYPE_USER = -1;
@@ -36,6 +41,11 @@ public class LinkUrlUtil {
     public static void handleWebURL(Context context, String text) {
         try {
             text = (text.startsWith("http://") || text.startsWith("https://") ? text : (text.startsWith("//") ? "http:" + text : "http://" + text));
+            String videoId = BilibiliVideoLinkParser.videoId(text);
+            if (videoId != null) {
+                openVideo(context, videoId);
+                return;
+            }
             // 很傻逼的一系列解析
             URL url = new URL(text);
             String path = url.getPath();
@@ -94,6 +104,11 @@ public class LinkUrlUtil {
     }
 
     public static void handleId(Context context, String text) {
+        String sharedVideo = BilibiliVideoLinkParser.extractVideoUrl(text);
+        if (sharedVideo != null) {
+            openSharedVideo(context, sharedVideo);
+            return;
+        }
         Pair<String, Integer> parse = parseId(text);
         if (parse != null) {
             String val = parse.first;
@@ -116,6 +131,60 @@ public class LinkUrlUtil {
                     break;
             }
         }
+    }
+
+    public static boolean hasTargetId(String text) {
+        return BilibiliVideoLinkParser.extractVideoUrl(text) != null || parseId(text) != null;
+    }
+
+    public static void openSharedVideo(Context context, String url) {
+        String id = BilibiliVideoLinkParser.videoId(url);
+        if (id != null) {
+            openVideo(context, id);
+            return;
+        }
+        CenterThreadPool.run(() -> {
+            String resolvedId = resolveSharedVideo(url);
+            new Handler(Looper.getMainLooper()).post(() -> {
+                if (context instanceof Activity) {
+                    Activity activity = (Activity) context;
+                    if (activity.isFinishing() || (Build.VERSION.SDK_INT >= 17 && activity.isDestroyed())) return;
+                }
+                if (resolvedId == null) MsgUtil.showMsg("无法解析这条视频分享链接");
+                else openVideo(context, resolvedId);
+            });
+        });
+    }
+
+    private static String resolveSharedVideo(String url) {
+        for (int redirects = 0; redirects < 4; redirects++) {
+            String candidate = BilibiliVideoLinkParser.normalize(url);
+            if (candidate == null) return null;
+            String id = BilibiliVideoLinkParser.videoId(candidate);
+            if (id != null) return id;
+            HttpUrl shortUrl = HttpUrl.parse(candidate);
+            if (shortUrl == null || !"b23.tv".equals(shortUrl.host())) return null;
+            try (Response response = NetWorkUtil.get(candidate, NetWorkUtil.webHeaders, location -> { })) {
+                String location = response.header("Location");
+                if (!response.isRedirect() || location == null) return null;
+                if (location.startsWith("bilibili://")) {
+                    url = location;
+                } else {
+                    HttpUrl destination = shortUrl.resolve(location);
+                    if (destination == null) return null;
+                    url = destination.toString();
+                }
+            } catch (IOException error) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static void openVideo(Context context, String id) {
+        TerminalContext terminal = TerminalContext.getInstance();
+        if (id.startsWith("BV")) terminal.enterVideoDetailPage(context, id);
+        else terminal.enterVideoDetailPage(context, Long.parseLong(id.substring(2)));
     }
 
     private static void handleShortUrl(Context context, String url) {

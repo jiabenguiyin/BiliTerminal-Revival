@@ -12,6 +12,7 @@ import android.view.MenuItem;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.ScrollView;
@@ -27,11 +28,17 @@ public final class PlayerOptionsMenu {
     private final PopupMenu commands;
     private final Context context;
     private final float density, fontScale;
+    private final boolean dismissOnBlankTap;
     private Dialog dialog;
     private Runnable onDismiss;
 
     public PlayerOptionsMenu(Activity owner, View anchor) {
+        this(owner, anchor, false);
+    }
+
+    public PlayerOptionsMenu(Activity owner, View anchor, boolean dismissOnBlankTap) {
         this.owner = owner;
+        this.dismissOnBlankTap = dismissOnBlankTap;
         // Keep the Activity's window identity. Scaling only this menu also avoids changing
         // the legacy player's video transforms and physical button hit coordinates.
         context = new ContextThemeWrapper(owner, R.style.PlayerOptionsTheme);
@@ -100,27 +107,47 @@ public final class PlayerOptionsMenu {
         background.setColor(0xff262626);
         background.setCornerRadius(dp(8));
         scroll.setBackgroundDrawable(background);
+        scroll.setClickable(true);
 
         Dialog current = new Dialog(context);
         current.setOwnerActivity(owner);
         current.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog = current;
-        current.setContentView(scroll);
-        current.setCanceledOnTouchOutside(true);
-        current.setOnDismissListener(ignored -> {
-            if (dialog == current) dialog = null;
-            if (onDismiss != null) onDismiss.run();
-        });
+        FrameLayout outside = new FrameLayout(context);
+        outside.setClickable(true);
+        outside.setOnClickListener(view -> current.dismiss());
         View bounds = owner.findViewById(android.R.id.content);
         int width = bounds == null ? 0 : bounds.getWidth();
         int height = bounds == null ? 0 : bounds.getHeight();
         if (width <= 0) width = owner.getResources().getDisplayMetrics().widthPixels;
         if (height <= 0) height = owner.getResources().getDisplayMetrics().heightPixels;
+        int windowWidth = dismissOnBlankTap ? width : 0;
+        int windowHeight = dismissOnBlankTap ? height : 0;
+        boolean round=SharedPreferencesUtil.getBoolean("player_ui_round",false)
+                ||android.os.Build.VERSION.SDK_INT>=23&&owner.getResources().getConfiguration().isScreenRound();
+        if (dismissOnBlankTap && round) {
+            int side = Math.max(1, Math.round(Math.min(width, height) * .70f));
+            width = side;
+            height = side;
+        } else if(round){int side=Math.max(1,Math.round(Math.min(width,height)*.70f));width=side;height=side;}
         int gap = Math.max(2, Math.min(dp(12), Math.min(width, height) / 20));
         width = Math.max(1, Math.min(width - 2 * gap, dp(320)));
         height = Math.max(1, height - 2 * gap);
         scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.AT_MOST));
+        if (dismissOnBlankTap) {
+            outside.addView(scroll, new FrameLayout.LayoutParams(
+                    scroll.getMeasuredWidth(), scroll.getMeasuredHeight(), Gravity.CENTER));
+            current.setContentView(outside);
+        } else {
+            current.setContentView(scroll);
+            windowWidth = width;
+        }
+        current.setCanceledOnTouchOutside(true);
+        current.setOnDismissListener(ignored -> {
+            if (dialog == current) dialog = null;
+            if (onDismiss != null) onDismiss.run();
+        });
         Window window = current.getWindow();
         if (window != null) {
             window.setFlags(owner.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_FULLSCREEN,
@@ -132,10 +159,14 @@ public final class PlayerOptionsMenu {
             WindowManager.LayoutParams params = window.getAttributes();
             params.dimAmount = 0.45f;
             window.setAttributes(params);
-            window.setLayout(width, Math.min(height, scroll.getMeasuredHeight()));
+            if (dismissOnBlankTap) window.setLayout(windowWidth, windowHeight);
+            else window.setLayout(width, Math.min(height, scroll.getMeasuredHeight()));
         }
         current.show();
-        if (window != null) window.setLayout(width, Math.min(height, scroll.getMeasuredHeight()));
+        if (window != null) {
+            if (dismissOnBlankTap) window.setLayout(windowWidth, windowHeight);
+            else window.setLayout(width, Math.min(height, scroll.getMeasuredHeight()));
+        }
     }
 
     private TextView text(CharSequence value, int sp) {

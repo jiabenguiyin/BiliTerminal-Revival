@@ -89,7 +89,7 @@ public class MenuActivity extends BaseActivity {
                 setPageName(Objects.requireNonNull(btnNames.get(from)).first);
         }
 
-        findViewById(R.id.top).setOnClickListener(view -> finish());
+        setTopbarBackAction(this::finish);
 
         List<String> btnList;
 
